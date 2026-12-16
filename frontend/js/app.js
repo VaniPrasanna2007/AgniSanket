@@ -6953,7 +6953,7 @@ async function handleLoginSubmit(e) {
 }
 
 async function handleLogout() {
-    await clearUserScopedCaches(false);
+    await clearUserScopedCaches(true);
     try {
         await fetch(`${API_BASE}/api/auth/logout`, { method: "POST" });
     } catch (e) {}
