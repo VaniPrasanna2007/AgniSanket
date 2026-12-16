@@ -307,6 +307,60 @@ class TestProductionIntegrity(unittest.TestCase):
         for idx, blk in enumerate(blocks):
             compile(textwrap.dedent(blk), f"scheduled_firms_scan_block_{idx}.py", "exec")
 
+    def test_10_frontend_indexeddb_cache_integrity(self):
+        """Verify frontend uses compact, versioned, user-scoped IndexedDB caching instead of localStorage blobs."""
+        import subprocess
+        with open("frontend/js/app.js", "r", encoding="utf-8") as f:
+            app_js = f.read()
+
+        for sym in [
+            "AGNI_IDB_NAME",
+            "AGNI_CACHE_SCHEMA_VERSION",
+            "compactHotspotClustersForCache",
+            "expandHotspotClustersFromCache",
+            "getIdbCache",
+            "setIdbCache",
+            "clearUserScopedCaches",
+            "getCacheUserScope",
+            "QuotaExceededError",
+        ]:
+            self.assertIn(sym, app_js, f"Missing IndexedDB cache symbol {sym} in app.js")
+
+        # Ensure fetchWithFallback does not write /api/hotspots directly to localStorage
+        self.assertNotIn('if (apiUrl.includes("/api/hotspots")) setCachedApiData("agnisanket_cache_hotspots"', app_js)
+
+        # Functional compaction round-trip test via Node.js
+        m_comp = re.search(r"function compactHotspotClustersForCache\(clusters\)\s*\{.*?\n\}", app_js, re.S)
+        m_exp = re.search(r"function expandHotspotClustersFromCache\(compactList\)\s*\{.*?\n\}", app_js, re.S)
+        self.assertIsNotNone(m_comp)
+        self.assertIsNotNone(m_exp)
+        js_harness = f"""
+        {m_comp.group(0)}
+        {m_exp.group(0)}
+        const sample = [{{
+            id: 2015, display_id: 2014, cluster_key: "c_22.007_70.797",
+            centroid_lat: 22.007, centroid_lon: 70.797, max_frp: 72.36, avg_frp: 40.0,
+            avg_confidence: 85, detection_count: 2, persistence_days: 1,
+            dist_to_nearest_industry_km: 1.2, nearest_industry_name: "Refinery",
+            predicted_class: "Possible Industrial Thermal Event", risk_score: 75.5,
+            government_status: "UNACKNOWLEDGED", first_detected: "2026-12-16T09:11:00",
+            last_detected: "2026-12-16T09:11:00", satellite_status: "UNAVAILABLE",
+            hotspots: [{{ id: 11080, latitude: 22.007, longitude: 70.797, frp: 72.36, brightness: 340.1, confidence: 85, acquisition_date: "2026-12-16T09:11:00", satellite: "N21", risk_score: 75.5, risk_level: "HIGH", color: "#EF4444" }}]
+        }}];
+        const rawBytes = Buffer.byteLength(JSON.stringify(sample));
+        const compact = compactHotspotClustersForCache(sample);
+        const compactBytes = Buffer.byteLength(JSON.stringify(compact));
+        const expanded = expandHotspotClustersFromCache(compact);
+        if (compactBytes >= rawBytes) throw new Error("Compaction did not shrink payload");
+        if (expanded[0].id !== 2015 || expanded[0].risk_score !== 75.5 || expanded[0].hotspots[0].color !== "#EF4444") {{
+            throw new Error("Round-trip expansion lost required fields");
+        }}
+        console.log(JSON.stringify({{ rawBytes, compactBytes }}));
+        """
+        out = subprocess.run(["node", "-e", js_harness], capture_output=True, text=True, check=True)
+        res = json.loads(out.stdout.strip())
+        self.assertLess(res["compactBytes"], res["rawBytes"])
+
 
 if __name__ == "__main__":
     unittest.main()

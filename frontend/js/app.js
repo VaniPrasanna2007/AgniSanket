@@ -352,8 +352,8 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
         } else {
             badge.className = "model-badge cached-mode";
             if (dot) dot.className = "pulse-dot-amber";
-            label.innerText = fState.cacheSource === "localStorage"
-                ? `Cached Data${obsShort ? ` (Obs: ${obsShort})` : ""}`
+            label.innerText = (fState.cacheSource === "IndexedDB" || fState.cacheSource === "localStorage")
+                ? `Cached Data (${fState.cacheSource}${obsShort ? ` · Obs: ${obsShort}` : ""})`
                 : "Offline / Fallback Data (API Unavailable)";
         }
 
@@ -386,20 +386,412 @@ function getAuthHeaders() {
 const _inFlightRequests = new Map();
 
 // SWR Cache Freshness Policy: 2 hours (7,200,000 ms) maximum cache lifetime
-// Stale cached data older than 2 hours is automatically discarded.
+// Oversized hotspot datasets use IndexedDB with compact schema & role-scoped isolation.
 const AGNI_CACHE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const AGNI_IDB_NAME = "AgniSanketCacheDB";
+const AGNI_IDB_DB_VERSION = 1;
+const AGNI_IDB_STORE = "api_cache";
+const AGNI_CACHE_SCHEMA_VERSION = "v2-idb-compact";
+const AGNI_IDB_MAX_ENTRIES = 10;
+
+let _idbPromise = null;
+let _idbUnavailable = false;
+const _agniMemoryCache = new Map();
+
+// Clean up legacy oversized localStorage hotspot cache if present from v1
+try { localStorage.removeItem("agnisanket_cache_hotspots"); } catch (_) {}
+
+function getCacheUserScope() {
+    try {
+        const u = currentUser || JSON.parse(localStorage.getItem("current_user") || "null");
+        if (u && u.username && u.role) {
+            return `${String(u.role).trim().toUpperCase()}:${String(u.username).trim()}`;
+        }
+    } catch (_) {}
+    return "ANON";
+}
+
+function getScopedStorageKey(baseKey) {
+    return `${baseKey}::${getCacheUserScope()}`;
+}
+
+function _computeDatasetMaxObs(list) {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    let maxObs = null;
+    for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        const dt = c && (c.last_detected || c.ld || c.first_detected || c.fd || c.acquisition_date);
+        if (dt && (!maxObs || String(dt) > maxObs)) {
+            maxObs = String(dt);
+        }
+    }
+    return maxObs;
+}
+
+function compactHotspotClustersForCache(clusters) {
+    if (!Array.isArray(clusters)) return [];
+    return clusters.map(c => {
+        const hs = Array.isArray(c.hotspots)
+            ? c.hotspots.map(h => [
+                h.id,
+                Number(h.latitude),
+                Number(h.longitude),
+                h.frp != null ? Number(h.frp) : 0,
+                h.brightness != null ? Number(h.brightness) : 0,
+                h.confidence != null ? Number(h.confidence) : 0,
+                h.acquisition_date || null,
+                h.satellite || null,
+                h.risk_score != null ? Number(h.risk_score) : 0
+            ])
+            : [];
+        return {
+            i: c.id,
+            d: c.display_id || c.cluster_number || c.id,
+            k: c.cluster_key || null,
+            la: c.centroid_lat,
+            lo: c.centroid_lon,
+            mf: c.max_frp,
+            af: c.avg_frp,
+            cf: c.avg_confidence,
+            dc: c.detection_count ?? hs.length,
+            pd: c.persistence_days,
+            dk: c.dist_to_nearest_industry_km,
+            in: c.nearest_industry_name || null,
+            pc: c.predicted_class || null,
+            rs: c.risk_score,
+            gs: c.government_status || "UNACKNOWLEDGED",
+            gn: c.government_notes || null,
+            ab: c.acknowledged_by || null,
+            aa: c.acknowledged_at || null,
+            fd: c.first_detected || null,
+            ld: c.last_detected || null,
+            ss: c.satellite_status || "UNAVAILABLE",
+            se: c.satellite_evidence_strength || null,
+            ht: c.hotspot_max_temp_c ?? null,
+            ta: c.thermal_anomaly_c ?? null,
+            cl: c.cloud_percentage ?? null,
+            sn: c.satellite_name || null,
+            ls: c.landsat_scene_id || null,
+            s2: c.sentinel2_scene_id || null,
+            hs
+        };
+    });
+}
+
+function expandHotspotClustersFromCache(compactList) {
+    if (!Array.isArray(compactList)) return [];
+    return compactList.map(r => {
+        // Handle non-compacted fallback entries gracefully
+        if (r && r.centroid_lat !== undefined && r.i === undefined) return r;
+        const hotspots = Array.isArray(r.hs)
+            ? r.hs.map(t => {
+                const rScore = t[8] != null ? Number(t[8]) : 0;
+                return {
+                    id: t[0],
+                    latitude: t[1],
+                    longitude: t[2],
+                    frp: t[3],
+                    brightness: t[4],
+                    confidence: t[5],
+                    acquisition_date: t[6],
+                    satellite: t[7],
+                    risk_score: rScore,
+                    risk_level: rScore > 70 ? "HIGH" : (rScore > 40 ? "MEDIUM" : "LOW"),
+                    color: rScore > 70 ? "#EF4444" : (rScore > 40 ? "#F97316" : "#22C55E")
+                };
+            })
+            : [];
+        return {
+            id: r.i,
+            display_id: r.d,
+            cluster_number: r.d,
+            cluster_key: r.k,
+            centroid_lat: r.la,
+            centroid_lon: r.lo,
+            max_frp: r.mf,
+            avg_frp: r.af,
+            avg_confidence: r.cf,
+            detection_count: r.dc,
+            num_hotspots: hotspots.length || r.dc || 1,
+            persistence_days: r.pd,
+            dist_to_nearest_industry_km: r.dk,
+            nearest_industry_name: r.in,
+            predicted_class: r.pc,
+            risk_score: r.rs,
+            government_status: r.gs,
+            government_notes: r.gn,
+            acknowledged_by: r.ab,
+            acknowledged_at: r.aa,
+            first_detected: r.fd,
+            last_detected: r.ld,
+            satellite_status: r.ss,
+            satellite_evidence_strength: r.se,
+            hotspot_max_temp_c: r.ht,
+            thermal_anomaly_c: r.ta,
+            cloud_percentage: r.cl,
+            satellite_name: r.sn,
+            landsat_scene_id: r.ls,
+            sentinel2_scene_id: r.s2,
+            hotspots
+        };
+    });
+}
+
+function openAgniCacheDb() {
+    if (_idbUnavailable || typeof indexedDB === "undefined") {
+        return Promise.resolve(null);
+    }
+    if (_idbPromise) return _idbPromise;
+
+    _idbPromise = new Promise((resolve) => {
+        try {
+            const timer = setTimeout(() => {
+                _idbUnavailable = true;
+                resolve(null);
+            }, 1500);
+
+            const req = indexedDB.open(AGNI_IDB_NAME, AGNI_IDB_DB_VERSION);
+            req.onupgradeneeded = (ev) => {
+                const db = ev.target.result;
+                if (db.objectStoreNames.contains(AGNI_IDB_STORE)) {
+                    db.deleteObjectStore(AGNI_IDB_STORE);
+                }
+                const store = db.createObjectStore(AGNI_IDB_STORE, { keyPath: "cacheKey" });
+                store.createIndex("cachedAt", "cachedAt", { unique: false });
+            };
+            req.onsuccess = (ev) => {
+                clearTimeout(timer);
+                const db = ev.target.result;
+                db.onversionchange = () => {
+                    db.close();
+                    _idbPromise = null;
+                };
+                resolve(db);
+            };
+            req.onerror = () => {
+                clearTimeout(timer);
+                _idbUnavailable = true;
+                resolve(null);
+            };
+            req.onblocked = () => {
+                clearTimeout(timer);
+                resolve(null);
+            };
+        } catch (_) {
+            _idbUnavailable = true;
+            resolve(null);
+        }
+    });
+    return _idbPromise;
+}
+
+async function getIdbCache(baseKey) {
+    const scope = getCacheUserScope();
+    const fullKey = `${baseKey}::${scope}`;
+    const isHotspots = baseKey === "hotspots";
+
+    const memHit = _agniMemoryCache.get(fullKey);
+    if (memHit && memHit.schemaVersion === AGNI_CACHE_SCHEMA_VERSION && memHit.userScope === scope) {
+        if (Date.now() - memHit.cachedAt <= AGNI_CACHE_MAX_AGE_MS) {
+            return {
+                ...memHit,
+                data: isHotspots ? expandHotspotClustersFromCache(memHit.data) : memHit.data
+            };
+        }
+        _agniMemoryCache.delete(fullKey);
+    }
+
+    const db = await openAgniCacheDb();
+    if (!db) return null;
+
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(AGNI_IDB_STORE, "readonly");
+            const store = tx.objectStore(AGNI_IDB_STORE);
+            const req = store.get(fullKey);
+            req.onsuccess = () => {
+                const rec = req.result;
+                if (!rec || rec.schemaVersion !== AGNI_CACHE_SCHEMA_VERSION || rec.userScope !== scope || !rec.cachedAt) {
+                    resolve(null);
+                    return;
+                }
+                if (Date.now() - rec.cachedAt > AGNI_CACHE_MAX_AGE_MS) {
+                    // Clean up expired entry asynchronously
+                    try {
+                        const delTx = db.transaction(AGNI_IDB_STORE, "readwrite");
+                        delTx.objectStore(AGNI_IDB_STORE).delete(fullKey);
+                    } catch (_) {}
+                    resolve(null);
+                    return;
+                }
+                resolve({
+                    ...rec,
+                    data: isHotspots ? expandHotspotClustersFromCache(rec.data) : rec.data
+                });
+            };
+            req.onerror = () => resolve(null);
+        } catch (_) {
+            resolve(null);
+        }
+    });
+}
+
+async function _evictIdbEntriesIfNeeded(db, keepMax = AGNI_IDB_MAX_ENTRIES) {
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(AGNI_IDB_STORE, "readwrite");
+            const store = tx.objectStore(AGNI_IDB_STORE);
+            const req = store.getAll();
+            req.onsuccess = () => {
+                const all = (req.result || []).sort((a, b) => (a.cachedAt || 0) - (b.cachedAt || 0));
+                const excess = all.length - keepMax;
+                if (excess > 0) {
+                    for (let i = 0; i < excess; i++) {
+                        store.delete(all[i].cacheKey);
+                    }
+                }
+                resolve();
+            };
+            req.onerror = () => resolve();
+        } catch (_) {
+            resolve();
+        }
+    });
+}
+
+async function setIdbCache(baseKey, data, meta = {}) {
+    if (!data) return false;
+    const scope = getCacheUserScope();
+    const fullKey = `${baseKey}::${scope}`;
+    const isHotspots = baseKey === "hotspots";
+    const incomingLatestObs = meta.latestObservation || (isHotspots ? _computeDatasetMaxObs(data) : (data.latest_satellite_observation || null));
+
+    const payload = isHotspots ? compactHotspotClustersForCache(data) : data;
+    const entry = {
+        cacheKey: fullKey,
+        baseKey,
+        userScope: scope,
+        schemaVersion: AGNI_CACHE_SCHEMA_VERSION,
+        cachedAt: Date.now(),
+        latestObservation: incomingLatestObs,
+        itemCount: Array.isArray(data) ? data.length : 1,
+        isFallback: Boolean(meta.isFallback),
+        data: payload
+    };
+
+    // Guard against stale/fallback responses overwriting newer cached data
+    const existingMem = _agniMemoryCache.get(fullKey);
+    if (existingMem && existingMem.schemaVersion === AGNI_CACHE_SCHEMA_VERSION && !existingMem.isFallback) {
+        if (entry.isFallback) return false;
+        if (existingMem.latestObservation && incomingLatestObs && String(incomingLatestObs) < String(existingMem.latestObservation)) {
+            return false;
+        }
+    }
+
+    if (_agniMemoryCache.size >= AGNI_IDB_MAX_ENTRIES && !_agniMemoryCache.has(fullKey)) {
+        const oldestKey = _agniMemoryCache.keys().next().value;
+        if (oldestKey) _agniMemoryCache.delete(oldestKey);
+    }
+    _agniMemoryCache.set(fullKey, entry);
+
+    const db = await openAgniCacheDb();
+    if (!db) return false;
+
+    const writeEntry = () => new Promise((resolve) => {
+        try {
+            const tx = db.transaction(AGNI_IDB_STORE, "readwrite");
+            const store = tx.objectStore(AGNI_IDB_STORE);
+            const getReq = store.get(fullKey);
+            getReq.onsuccess = () => {
+                const prev = getReq.result;
+                if (prev && prev.schemaVersion === AGNI_CACHE_SCHEMA_VERSION && !prev.isFallback) {
+                    if (entry.isFallback) {
+                        resolve(false);
+                        return;
+                    }
+                    if (prev.latestObservation && incomingLatestObs && String(incomingLatestObs) < String(prev.latestObservation)) {
+                        resolve(false);
+                        return;
+                    }
+                }
+                store.put(entry);
+            };
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = (ev) => {
+                const errName = ev?.target?.error?.name || "";
+                resolve(errName === "QuotaExceededError" ? "QUOTA" : false);
+            };
+            tx.onabort = () => resolve(false);
+        } catch (_) {
+            resolve(false);
+        }
+    });
+
+    await _evictIdbEntriesIfNeeded(db, AGNI_IDB_MAX_ENTRIES - 1);
+    let wrote = await writeEntry();
+    if (wrote === "QUOTA") {
+        // Evict down to minimal entries cleanly on storage pressure and retry once
+        await _evictIdbEntriesIfNeeded(db, 1);
+        wrote = await writeEntry();
+    }
+    return wrote === true;
+}
+
+async function clearUserScopedCaches(clearAll = false) {
+    const scope = getCacheUserScope();
+    for (const k of Array.from(_agniMemoryCache.keys())) {
+        if (clearAll || k.endsWith(`::${scope}`) || k.endsWith("::ANON")) {
+            _agniMemoryCache.delete(k);
+        }
+    }
+    try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+            const lsKey = localStorage.key(i);
+            if (lsKey && lsKey.startsWith("agnisanket_cache_")) {
+                localStorage.removeItem(lsKey);
+            }
+        }
+    } catch (_) {}
+
+    const db = await openAgniCacheDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+        try {
+            const tx = db.transaction(AGNI_IDB_STORE, "readwrite");
+            const store = tx.objectStore(AGNI_IDB_STORE);
+            if (clearAll) {
+                store.clear();
+            } else {
+                const req = store.getAll();
+                req.onsuccess = () => {
+                    (req.result || []).forEach((rec) => {
+                        if (!rec.userScope || rec.userScope === scope || rec.userScope === "ANON") {
+                            store.delete(rec.cacheKey);
+                        }
+                    });
+                };
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        } catch (_) {
+            resolve();
+        }
+    });
+}
 
 function getCachedApiData(cacheKey) {
+    if (cacheKey === "agnisanket_cache_hotspots") {
+        return null; // Oversized hotspots now live in IndexedDB via getIdbCache("hotspots")
+    }
     try {
-        const item = localStorage.getItem(cacheKey);
+        const item = localStorage.getItem(getScopedStorageKey(cacheKey));
         if (!item) return null;
         const parsed = JSON.parse(item);
         if (!parsed || typeof parsed !== "object" || !parsed.cachedAt || typeof parsed.cachedAt !== "number") {
             return null;
         }
-        // Cache Freshness Check: Expire cache if older than AGNI_CACHE_MAX_AGE_MS (2 hours)
-        if (Date.now() - parsed.cachedAt > AGNI_CACHE_MAX_AGE_MS) {
-            localStorage.removeItem(cacheKey);
+        if (parsed.schemaVersion !== AGNI_CACHE_SCHEMA_VERSION || (Date.now() - parsed.cachedAt > AGNI_CACHE_MAX_AGE_MS)) {
+            localStorage.removeItem(getScopedStorageKey(cacheKey));
             return null;
         }
         return parsed;
@@ -409,9 +801,14 @@ function getCachedApiData(cacheKey) {
 }
 
 function setCachedApiData(cacheKey, data) {
+    if (!data) return;
+    if (cacheKey === "agnisanket_cache_hotspots") {
+        setIdbCache("hotspots", data, { isFallback: false });
+        return;
+    }
     try {
-        if (!data) return;
-        localStorage.setItem(cacheKey, JSON.stringify({
+        localStorage.setItem(getScopedStorageKey(cacheKey), JSON.stringify({
+            schemaVersion: AGNI_CACHE_SCHEMA_VERSION,
             data,
             cachedAt: Date.now()
         }));
@@ -477,8 +874,7 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
                 updateDataSourceBanner(true, apiUrl);
                 const data = await res.json();
                 if (isGetMethod) {
-                    if (apiUrl.includes("/api/hotspots")) setCachedApiData("agnisanket_cache_hotspots", data);
-                    else if (apiUrl.includes("/api/stats")) setCachedApiData("agnisanket_cache_stats", data);
+                    if (apiUrl.includes("/api/stats")) setCachedApiData("agnisanket_cache_stats", data);
                     else if (apiUrl.includes("/api/facilities")) setCachedApiData("agnisanket_cache_facilities", data);
                 }
                 return data;
@@ -662,10 +1058,17 @@ document.addEventListener("DOMContentLoaded", () => {
     const btnScan = document.getElementById("btn-scan");
     if (btnScan) btnScan.addEventListener("click", () => triggerScan(false));
     document.getElementById("btn-retrain")?.addEventListener("click", triggerRetrain);
-    document.getElementById("filter-risk")?.addEventListener("change", () => loadHotspotClusters(false));
-    document.getElementById("filter-status")?.addEventListener("change", () => loadHotspotClusters(false));
-    document.getElementById("filter-facility")?.addEventListener("change", () => loadHotspotClusters(false));
-    document.getElementById("filter-confidence")?.addEventListener("change", () => loadHotspotClusters(false));
+    const applyClientFilters = () => {
+        if (_hotspotsHasLiveLoaded && Array.isArray(allClusters) && allClusters.length > 0) {
+            renderHotspotsUI(getFilteredAnalystClusters(), false);
+        } else {
+            loadHotspotClusters(false);
+        }
+    };
+    document.getElementById("filter-risk")?.addEventListener("change", applyClientFilters);
+    document.getElementById("filter-status")?.addEventListener("change", applyClientFilters);
+    document.getElementById("filter-facility")?.addEventListener("change", applyClientFilters);
+    document.getElementById("filter-confidence")?.addEventListener("change", applyClientFilters);
     document.getElementById("btn-analyst-reset-filters")?.addEventListener("click", resetAnalystFilters);
     document.getElementById("btn-close-drawer")?.addEventListener("click", closeDrawer);
 
@@ -3255,6 +3658,22 @@ function applyDashboardStatsData(data) {
         updateDataSourceBanner(isLiveApiConnected);
     }
 
+    // Automatically refresh hotspots when backend live /api/stats reports newer observations or cluster changes
+    if (_statsHasLiveLoaded && data && (data.latest_satellite_observation || data.total_clusters != null)) {
+        const statsObs = data.latest_satellite_observation || "";
+        const statsCount = data.total_clusters ?? "";
+        const loadedMeta = window._agniLoadedHotspotsMeta;
+        if (loadedMeta) {
+            const obsChanged = statsObs && loadedMeta.latestObservation && statsObs > loadedMeta.latestObservation;
+            const countChanged = statsCount !== "" && Number(statsCount) !== Number(loadedMeta.count);
+            const metaKey = `${statsObs}|${statsCount}`;
+            if ((obsChanged || countChanged) && window._agniStatsRefreshTriggeredFor !== metaKey) {
+                window._agniStatsRefreshTriggeredFor = metaKey;
+                loadHotspotClusters(true, { forceRefresh: true });
+            }
+        }
+    }
+
     const badge = document.getElementById("ml-model-badge");
     if (badge) {
         if (data.ml_model_status && data.ml_model_status.includes("TRAINED")) {
@@ -3381,7 +3800,11 @@ async function handleAnalystClusterSearch() {
         }
     }
 
-    await loadHotspotClusters(false);
+    if (_hotspotsHasLiveLoaded && Array.isArray(allClusters) && allClusters.length > 0) {
+        renderHotspotsUI(getFilteredAnalystClusters(), false);
+    } else {
+        await loadHotspotClusters(false);
+    }
 
     const filtered = getFilteredAnalystClusters();
     if (filtered.length === 1) {
@@ -3436,7 +3859,11 @@ function resetAnalystFilters() {
     const feedback = document.getElementById("map-search-feedback");
     if (feedback) feedback.innerText = "";
 
-    loadHotspotClusters(false);
+    if (_hotspotsHasLiveLoaded && Array.isArray(allClusters) && allClusters.length > 0) {
+        renderHotspotsUI(getFilteredAnalystClusters(), false);
+    } else {
+        loadHotspotClusters(false);
+    }
     if (map) {
         map.setView([22.5, 82.0], 5);
     }
@@ -3450,7 +3877,13 @@ function renderHotspotsUI(clusters, silent = false) {
     if (!clusters || !Array.isArray(clusters)) return;
 
     const riskVal = document.getElementById("filter-risk")?.value || "all";
-    const dataSignature = `${riskVal}_${analystClusterSearchQuery}_${clusters.length}_${clusters.slice(0, 10).map(c => c.id + ':' + Math.round(c.risk_score || 0)).join(',')}`;
+    const statusVal = document.getElementById("filter-status")?.value || "all";
+    const facVal = document.getElementById("filter-facility")?.value || "all";
+    const confVal = document.getElementById("filter-confidence")?.value || "all";
+    const maxObsSig = _computeDatasetMaxObs(clusters) || "";
+    const lastIdSig = clusters.length > 0 ? clusters[clusters.length - 1].id : 0;
+    const govNonDefaultCount = clusters.reduce((acc, c) => acc + ((c.government_status && c.government_status !== "UNACKNOWLEDGED") ? 1 : 0), 0);
+    const dataSignature = `${riskVal}_${statusVal}_${facVal}_${confVal}_${analystClusterSearchQuery}_${clusters.length}_${lastIdSig}_${maxObsSig}_${govNonDefaultCount}_${clusters.slice(0, 10).map(c => c.id + ':' + Math.round(c.risk_score || 0)).join(',')}`;
     if (silent && window._lastHotspotDataSignature === dataSignature) {
         return;
     }
@@ -3719,17 +4152,26 @@ function renderHotspotsUI(clusters, silent = false) {
     renderReportsViewData();
 }
 
-async function loadHotspotClusters(silent = false) {
+async function loadHotspotClusters(silent = false, options = {}) {
+    const forceRefresh = Boolean(options && options.forceRefresh);
     const incidentList = document.getElementById("cluster-list-container") || document.getElementById("incident-list");
+    const scopeAtStart = getCacheUserScope();
 
-    // STEP 1: Immediate SWR Hydration & Render from valid local cache
+    // STEP 1: Immediate SWR Hydration & Render from compact user-scoped IndexedDB cache
     let hasRenderedFromCache = false;
-    if (!_hotspotsHasLiveLoaded && (!allClusters || allClusters.length === 0)) {
-        const cached = getCachedApiData("agnisanket_cache_hotspots");
+    if (!forceRefresh && !_hotspotsHasLiveLoaded && (!allClusters || allClusters.length === 0)) {
+        const cached = await getIdbCache("hotspots");
+        if (getCacheUserScope() !== scopeAtStart) return;
         if (cached && cached.data && Array.isArray(cached.data) && cached.data.length > 0) {
             allClusters = cached.data;
             allClusters.forEach(c => normalizeClusterObject(c));
             window.allClusters = allClusters;
+            window._agniLoadedHotspotsMeta = {
+                latestObservation: cached.latestObservation || _computeDatasetMaxObs(allClusters),
+                count: allClusters.length,
+                key: `${cached.latestObservation || ""}|${allClusters.length}`,
+                fromCache: true
+            };
 
             const elStatClusters = document.getElementById("stat-clusters");
             if (elStatClusters) elStatClusters.innerText = allClusters.length;
@@ -3743,11 +4185,14 @@ async function loadHotspotClusters(silent = false) {
             const invHighBadge = document.getElementById("investigation-high-risk-count");
             if (invHighBadge) invHighBadge.innerText = `${highRiskCount} Anomalies`;
 
+            if (!isLiveApiConnected) {
+                if (cached.latestObservation && window._agniFreshness) {
+                    window._agniFreshness.latestSatelliteObservation = window._agniFreshness.latestSatelliteObservation || cached.latestObservation;
+                }
+                updateDataSourceBanner(false, "", { usingCache: true, cacheSource: "IndexedDB" });
+            }
             renderHotspotsUI(getFilteredAnalystClusters(), silent);
             hasRenderedFromCache = true;
-            if (!isLiveApiConnected) {
-                updateDataSourceBanner(false, "", { usingCache: true, cacheSource: "localStorage" });
-            }
         }
     }
 
@@ -3760,15 +4205,38 @@ async function loadHotspotClusters(silent = false) {
     _isHotspotFetchInFlight = true;
 
     try {
-        const fetchOpts = hasRenderedFromCache ? { timeout: 12000 } : {};
+        const fetchOpts = hasRenderedFromCache ? { timeout: 15000 } : {};
         const clustersData = await fetchWithFallback(`${API_BASE}/api/hotspots?risk_threshold=0.0`, "data/clusters.json", fetchOpts);
         if (!clustersData || !Array.isArray(clustersData)) return;
+        if (getCacheUserScope() !== scopeAtStart) return;
 
-        _hotspotsHasLiveLoaded = true;
+        const incomingMaxObs = _computeDatasetMaxObs(clustersData);
+        const isLiveResp = Boolean(isLiveApiConnected);
 
+        // Guard against stale static fallback overwriting newer IndexedDB-hydrated dataset
+        if (!isLiveResp && hasRenderedFromCache && window._agniLoadedHotspotsMeta?.latestObservation) {
+            if (!incomingMaxObs || incomingMaxObs <= window._agniLoadedHotspotsMeta.latestObservation) {
+                console.log("[AgniSanket SWR] Preserving newer IndexedDB cached dataset over older fallback.");
+                return;
+            }
+        }
+
+        _hotspotsHasLiveLoaded = isLiveResp;
         allClusters = clustersData;
         allClusters.forEach(c => normalizeClusterObject(c));
         window.allClusters = allClusters;
+        window._agniLoadedHotspotsMeta = {
+            latestObservation: incomingMaxObs,
+            count: allClusters.length,
+            key: `${window._agniFreshness?.latestSatelliteObservation || incomingMaxObs || ""}|${allClusters.length}`,
+            fromCache: !isLiveResp
+        };
+
+        // Persist compact representation asynchronously via setIdbCache (protected against stale overwrites)
+        setIdbCache("hotspots", clustersData, {
+            latestObservation: incomingMaxObs,
+            isFallback: !isLiveResp
+        });
 
         // Derive latest satellite observation from loaded clusters if stats endpoint hasn't provided it yet
         if (!window._agniFreshness.latestSatelliteObservation && allClusters.length > 0) {
@@ -6300,6 +6768,19 @@ async function launchDemoSession(role) {
             };
         }
 
+        // Reset in-memory role state before activating new user session
+        const prevUserKey = currentUser ? `${currentUser.role}:${currentUser.username}` : null;
+        const nextUserKey = sessionUser ? `${sessionUser.role}:${sessionUser.username}` : null;
+        if (prevUserKey && nextUserKey && prevUserKey !== nextUserKey) {
+            _hotspotsHasLiveLoaded = false;
+            _statsHasLiveLoaded = false;
+            allClusters = [];
+            window.allClusters = [];
+            window._lastHotspotDataSignature = null;
+            window._agniLoadedHotspotsMeta = null;
+            window._agniStatsRefreshTriggeredFor = null;
+        }
+
         authToken = sessionToken;
         localStorage.setItem("auth_token", authToken);
         localStorage.setItem("token", authToken);
@@ -6412,9 +6893,21 @@ async function handleLoginSubmit(e) {
         }
         const data = await res.json();
         if (res.ok) {
+            const prevUserKey = currentUser ? `${currentUser.role}:${currentUser.username}` : null;
+            const nextUserKey = data.user ? `${data.user.role}:${data.user.username}` : null;
+            if (prevUserKey && nextUserKey && prevUserKey !== nextUserKey) {
+                _hotspotsHasLiveLoaded = false;
+                _statsHasLiveLoaded = false;
+                allClusters = [];
+                window.allClusters = [];
+                window._lastHotspotDataSignature = null;
+                window._agniLoadedHotspotsMeta = null;
+                window._agniStatsRefreshTriggeredFor = null;
+            }
             authToken = data.access_token;
             localStorage.setItem("auth_token", authToken);
             localStorage.setItem("token", authToken);
+            localStorage.setItem("current_user", JSON.stringify(data.user));
             currentUser = data.user;
 
             // Route directly to respective dashboard or saved target route
@@ -6460,6 +6953,7 @@ async function handleLoginSubmit(e) {
 }
 
 async function handleLogout() {
+    await clearUserScopedCaches(false);
     try {
         await fetch(`${API_BASE}/api/auth/logout`, { method: "POST" });
     } catch (e) {}
@@ -6470,6 +6964,13 @@ async function handleLogout() {
     localStorage.removeItem("agnisanket_current_page");
     sessionStorage.removeItem("agnisanket_target_route");
     currentUser = null;
+    _hotspotsHasLiveLoaded = false;
+    _statsHasLiveLoaded = false;
+    allClusters = [];
+    window.allClusters = [];
+    window._lastHotspotDataSignature = null;
+    window._agniLoadedHotspotsMeta = null;
+    window._agniStatsRefreshTriggeredFor = null;
     activeBoomingIncident = null;
     activeBoomingRole = null;
     if (typeof dismissBoomingAlertModal === "function") dismissBoomingAlertModal();
