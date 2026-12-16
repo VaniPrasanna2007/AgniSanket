@@ -1,0 +1,190 @@
+name: Scheduled NASA FIRMS Satellite Ingestion
+
+on:
+  schedule:
+    # Run every 6 hours at :15 UTC (4 runs/day within Render Free, Neon Free & FIRMS limits)
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "NASA FIRMS lookback window in days (1-5)"
+        required: false
+        default: "1"
+
+concurrency:
+  group: agnisanket-firms-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-firms-ingestion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BACKEND_URL: "https://agnisanket-1.onrender.com"
+      SCAN_DAYS: ${{ github.event.inputs.days || '1' }}
+
+    steps:
+      - name: Validate required GitHub Actions secrets
+        env:
+          SCAN_USER: ${{ secrets.AGNISANKET_ADMIN_USERNAME }}
+          SCAN_PASS: ${{ secrets.AGNISANKET_ADMIN_PASSWORD }}
+        run: |
+          if [ -z "$SCAN_USER" ] || [ -z "$SCAN_PASS" ]; then
+            echo "::error::Missing required GitHub Actions secrets: AGNISANKET_ADMIN_USERNAME and/or AGNISANKET_ADMIN_PASSWORD."
+            exit 1
+          fi
+          echo "Required authentication secrets are configured."
+
+      - name: Wake up Render backend & verify health
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          base = os.environ["BACKEND_URL"].rstrip("/")
+          last_err = None
+          for attempt in range(1, 9):
+              try:
+                  req = urllib.request.Request(f"{base}/api/health", headers={"User-Agent": "AgniSanket-GHA-Scheduler/1.0"})
+                  with urllib.request.urlopen(req, timeout=25) as resp:
+                      body = json.loads(resp.read().decode("utf-8"))
+                  print(f"[Attempt {attempt}] /api/health HTTP {resp.status}: db={body.get('database_type')}, persistent={body.get('is_persistent_db')}, firms_key_configured={body.get('firms_key_configured')}")
+                  if not body.get("firms_key_configured"):
+                      print("::error::Backend FIRMS_MAP_KEY is not configured on Render.")
+                      sys.exit(1)
+                  sys.exit(0)
+              except Exception as exc:
+                  last_err = exc
+                  print(f"[Attempt {attempt}/8] Backend waking or transient error: {exc}")
+                  time.sleep(12)
+          print(f"::error::Backend failed to respond to /api/health after 8 attempts: {last_err}")
+          sys.exit(1)
+          PYEOF
+
+      - name: Authenticate runtime session & trigger incremental NASA FIRMS scan
+        env:
+          SCAN_USER: ${{ secrets.AGNISANKET_ADMIN_USERNAME }}
+          SCAN_PASS: ${{ secrets.AGNISANKET_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          base = os.environ["BACKEND_URL"].rstrip("/")
+          scan_days = max(1, min(5, int(os.environ.get("SCAN_DAYS", "1") or "1")))
+
+          # 1. Authenticate at runtime for a short-lived JWT (never persisted as secret)
+          login_payload = json.dumps({
+              "username": os.environ["SCAN_USER"],
+              "password": os.environ["SCAN_PASS"],
+              "role": "ADMIN",
+          }).encode("utf-8")
+
+          token = None
+          for attempt in range(1, 4):
+              try:
+                  req = urllib.request.Request(
+                      f"{base}/api/auth/login",
+                      data=login_payload,
+                      headers={"Content-Type": "application/json", "User-Agent": "AgniSanket-GHA-Scheduler/1.0"},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      auth_body = json.loads(resp.read().decode("utf-8"))
+                  token = auth_body.get("access_token")
+                  if token:
+                      print(f"::add-mask::{token}")
+                      break
+              except urllib.error.HTTPError as he:
+                  err_txt = he.read().decode("utf-8", errors="ignore")
+                  if he.code in (401, 403):
+                      print(f"::error::Authentication failed (HTTP {he.code}). Check AGNISANKET_ADMIN_USERNAME / AGNISANKET_ADMIN_PASSWORD secrets.")
+                      sys.exit(1)
+                  print(f"[Login attempt {attempt}/3] HTTP {he.code}: {err_txt[:200]}")
+              except Exception as exc:
+                  print(f"[Login attempt {attempt}/3] Error: {exc}")
+              time.sleep(5)
+
+          if not token:
+              print("::error::Failed to acquire short-lived JWT access token.")
+              sys.exit(1)
+
+          # 2. Trigger incremental /api/scan with transient error retries & overlap guard
+          scan_result = None
+          for attempt in range(1, 4):
+              try:
+                  req = urllib.request.Request(
+                      f"{base}/api/scan?days={scan_days}",
+                      data=b"",
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Content-Type": "application/json",
+                          "User-Agent": "AgniSanket-GHA-Scheduler/1.0",
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      scan_result = json.loads(resp.read().decode("utf-8"))
+                  break
+              except urllib.error.HTTPError as he:
+                  err_txt = he.read().decode("utf-8", errors="ignore")
+                  print(f"[Scan attempt {attempt}/3] HTTP {he.code}: {err_txt[:300]}")
+                  if "FIRMS_MAP_KEY" in err_txt or he.code in (400, 401, 403):
+                      print(f"::error::Non-retryable scan error (HTTP {he.code}): {err_txt[:300]}")
+                      sys.exit(1)
+              except Exception as exc:
+                  print(f"[Scan attempt {attempt}/3] Transient error: {exc}")
+              time.sleep(15)
+
+          if scan_result is None:
+              print("::error::/api/scan failed after 3 attempts.")
+              sys.exit(1)
+
+          status = scan_result.get("status")
+          print("Scan response summary:", json.dumps({
+              "status": status,
+              "real_firms_hotspots_retrieved": scan_result.get("real_firms_hotspots_retrieved"),
+              "new_hotspots_stored": scan_result.get("new_hotspots_stored"),
+              "clusters_processed": scan_result.get("clusters_processed"),
+              "clusters_updated": scan_result.get("clusters_updated"),
+              "clusters_created": scan_result.get("clusters_created"),
+              "latest_observation_at": scan_result.get("latest_observation_at"),
+              "high_risk_alerts_triggered": scan_result.get("high_risk_alerts_triggered"),
+          }, indent=2))
+
+          if status == "in_progress":
+              print("Another scan is already running; waiting briefly for completion without duplicating work...")
+              time.sleep(15)
+
+          # 3. Verify updated /api/stats telemetry
+          stats_req = urllib.request.Request(f"{base}/api/stats", headers={"User-Agent": "AgniSanket-GHA-Scheduler/1.0"})
+          with urllib.request.urlopen(stats_req, timeout=30) as sresp:
+              stats = json.loads(sresp.read().decode("utf-8"))
+
+          summary_fields = {
+              "database_type": stats.get("database_type"),
+              "is_persistent_db": stats.get("is_persistent_db"),
+              "firms_key_configured": stats.get("firms_key_configured"),
+              "data_freshness": stats.get("data_freshness"),
+              "latest_satellite_observation": stats.get("latest_satellite_observation"),
+              "last_successful_ingestion": stats.get("last_successful_ingestion"),
+              "last_ingestion_status": stats.get("last_ingestion_status"),
+              "total_raw_detections": stats.get("total_raw_detections"),
+              "total_clusters": stats.get("total_clusters"),
+              "synthetic_excluded_count": stats.get("synthetic_excluded_count"),
+              "high_risk_anomalies": stats.get("high_risk_anomalies"),
+          }
+          print("Post-scan /api/stats:", json.dumps(summary_fields, indent=2))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("### AgniSanket Scheduled Satellite Ingestion\n\n")
+                  sf.write(f"- **Scan Status:** `{status}`\n")
+                  sf.write(f"- **FIRMS Retrieved:** `{scan_result.get('real_firms_hotspots_retrieved', 0)}`\n")
+                  sf.write(f"- **New Records Stored:** `{scan_result.get('new_hotspots_stored', 0)}`\n")
+                  sf.write(f"- **Latest Satellite Obs:** `{stats.get('latest_satellite_observation')}`\n")
+                  sf.write(f"- **Data Freshness:** `{stats.get('data_freshness')}`\n")
+                  sf.write(f"- **Database:** `{stats.get('database_type')}` (persistent=`{stats.get('is_persistent_db')}`)\n")
+          PYEOF

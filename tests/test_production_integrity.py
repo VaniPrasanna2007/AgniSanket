@@ -252,6 +252,61 @@ class TestProductionIntegrity(unittest.TestCase):
         self.assertNotIn("08 Sep 2026 (Live)", html)
         self.assertIn("reports-shift-summary-tbody", html)
 
+    def test_08_synthetic_cluster_excluded_but_preserved_in_db(self):
+        """Verify test_high_risk_key stays preserved in DB while excluded from genuine production APIs."""
+        syn = self.db.query(HotspotCluster).filter(HotspotCluster.cluster_key == "test_high_risk_key").first()
+        self.assertIsNotNone(syn, "Baseline DB must preserve test_high_risk_key rather than deleting historical rows")
+
+        stats = self.client.get("/api/stats").json()
+        self.assertGreaterEqual(stats.get("synthetic_excluded_count", 0), 1)
+        total_raw_rows = self.db.query(HotspotCluster).count()
+        self.assertLess(stats["total_clusters"], total_raw_rows)
+
+        hotspots = self.client.get("/api/hotspots?risk_threshold=0.0").json()
+        self.assertEqual(len(hotspots), stats["total_clusters"])
+        self.assertFalse(any(h["id"] == syn.id or h.get("cluster_key") == "test_high_risk_key" for h in hotspots))
+
+        detail = self.client.get(f"/api/hotspots/{syn.id}")
+        self.assertEqual(detail.status_code, 404)
+
+        analyst_tok = self._login("analyst1", "Analyst123!", "ANALYST")
+        gov_tok = self._login("gov1", "GovAuth123!", "GOVERNMENT_AUTHORITY")
+        alerts = self.client.get("/api/alerts", headers={"Authorization": f"Bearer {analyst_tok}"}).json()["alerts"]
+        self.assertFalse(any(a.get("cluster_id") == syn.id for a in alerts))
+
+        incidents = self.client.get("/api/government/incidents", headers={"Authorization": f"Bearer {gov_tok}"}).json()
+        self.assertFalse(any(i.get("cluster_id") == syn.id for i in incidents))
+
+        dispatches = self.client.get("/api/government/dispatches", headers={"Authorization": f"Bearer {gov_tok}"}).json()
+        self.assertFalse(any(d.get("cluster_id") == syn.id for d in dispatches))
+
+        rep = self.client.post("/api/government/reports/generate", json={"scope": "ALL"}, headers={"Authorization": f"Bearer {gov_tok}"}).json()
+        self.assertFalse(any(i.get("cluster_id") == syn.id for i in rep.get("incidents", [])))
+
+    def test_09_scheduled_workflow_security_and_structure(self):
+        """Verify GitHub Actions scheduled FIRMS workflow uses secrets safely and prevents overlapping runs."""
+        wf_path = os.path.join(".github", "workflows", "scheduled_firms_scan.yml")
+        self.assertTrue(os.path.exists(wf_path), "Scheduled workflow must exist")
+        with open(wf_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        self.assertIn("cron:", content)
+        self.assertIn("workflow_dispatch:", content)
+        self.assertIn("concurrency:", content)
+        self.assertIn("secrets.AGNISANKET_ADMIN_USERNAME", content)
+        self.assertIn("secrets.AGNISANKET_ADMIN_PASSWORD", content)
+        self.assertIn("::add-mask::", content)
+        self.assertIn("Bearer {token}", content)
+        self.assertNotIn("AdminPassword123!", content)
+        self.assertNotIn("eyJ", content)
+
+        # Verify embedded Python blocks inside YAML compile cleanly
+        import textwrap
+        blocks = re.findall(r"python3 - <<'PYEOF'\n(.*?)\n\s*PYEOF", content, re.S)
+        self.assertGreaterEqual(len(blocks), 2)
+        for idx, blk in enumerate(blocks):
+            compile(textwrap.dedent(blk), f"scheduled_firms_scan_block_{idx}.py", "exec")
+
 
 if __name__ == "__main__":
     unittest.main()

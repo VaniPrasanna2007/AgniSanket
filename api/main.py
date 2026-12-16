@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload, defer
 from pydantic import BaseModel, Field
 
@@ -45,13 +45,37 @@ app = FastAPI(
 _display_id_cache = {"timestamp": 0, "id_to_disp": {}, "disp_to_id": {}}
 _api_response_cache = {}  # key -> (timestamp, content_bytes, content_type)
 
+SYNTHETIC_CLUSTER_PREFIXES = ("test_", "demo_", "fake_", "sim_", "synthetic_")
+
+def is_synthetic_cluster(cluster) -> bool:
+    if cluster is None:
+        return False
+    ck = (getattr(cluster, "cluster_key", None) or "").strip().lower()
+    return any(ck.startswith(prefix) for prefix in SYNTHETIC_CLUSTER_PREFIXES)
+
+def _synthetic_cluster_predicates():
+    ck_lower = func.lower(func.coalesce(HotspotCluster.cluster_key, ""))
+    return [func.substr(ck_lower, 1, len(prefix)) == prefix for prefix in SYNTHETIC_CLUSTER_PREFIXES]
+
+def apply_genuine_cluster_filter(query):
+    """Exclude synthetic/test clusters (e.g. test_high_risk_key) without deleting historical DB rows."""
+    for pred in _synthetic_cluster_predicates():
+        query = query.filter(~pred)
+    return query
+
+def genuine_clusters_query(db: Session):
+    return apply_genuine_cluster_filter(db.query(HotspotCluster))
+
+def count_synthetic_clusters(db: Session) -> int:
+    return db.query(HotspotCluster).filter(or_(*_synthetic_cluster_predicates())).count()
+
 def get_display_id_map(db: Session):
     global _display_id_cache
     now = time.time()
     if now - _display_id_cache["timestamp"] < 30 and _display_id_cache["id_to_disp"]:
         return _display_id_cache["id_to_disp"], _display_id_cache["disp_to_id"]
     
-    cluster_ids = db.query(HotspotCluster.id).order_by(HotspotCluster.id.asc()).all()
+    cluster_ids = apply_genuine_cluster_filter(db.query(HotspotCluster.id)).order_by(HotspotCluster.id.asc()).all()
     id_to_disp = {c_id[0]: idx + 1 for idx, c_id in enumerate(cluster_ids)}
     disp_to_id = {idx + 1: c_id[0] for idx, c_id in enumerate(cluster_ids)}
     
@@ -133,7 +157,7 @@ def run_pipeline_scan_worker(triggered_by: str = "manual", days: int = 2):
         if inserted_ids:
             inc_res = process_incremental_hotspots(db, new_hotspot_ids=inserted_ids, max_stac_enrich=0)
 
-        high_risk_clusters = db.query(HotspotCluster).filter(HotspotCluster.risk_score > 70.0).all()
+        high_risk_clusters = genuine_clusters_query(db).filter(HotspotCluster.risk_score > 70.0).all()
         for hr in high_risk_clusters:
             send_high_risk_alert({
                 "id": hr.id,
@@ -147,7 +171,7 @@ def run_pipeline_scan_worker(triggered_by: str = "manual", days: int = 2):
                 "dist_to_nearest_industry_km": hr.dist_to_nearest_industry_km
             })
 
-        total_clusters = db.query(HotspotCluster).count()
+        total_clusters = genuine_clusters_query(db).count()
         latest_obs = firms_res.get("latest_observation_at")
         if run_log is not None:
             run_log.completed_at = datetime.utcnow()
@@ -812,6 +836,8 @@ def get_admin_satellite_detections(sensor: Optional[str] = None, min_confidence:
             target_cluster = db.query(HotspotCluster).filter(HotspotCluster.id == cid_int).first()
             if not target_cluster and cid_int in disp_to_id:
                 target_cluster = db.query(HotspotCluster).filter(HotspotCluster.id == disp_to_id[cid_int]).first()
+            if is_synthetic_cluster(target_cluster):
+                target_cluster = None
 
         if target_cluster:
             fk_matches = db.query(RawHotspot).filter(RawHotspot.cluster_id == target_cluster.id).count()
@@ -869,7 +895,7 @@ def get_admin_satellite_observations(limit: int = 50, admin_user: User = Depends
 @app.get("/api/admin/incidents")
 def list_admin_incidents(status: Optional[str] = None, priority: Optional[str] = None, admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
     id_to_disp, _ = get_display_id_map(db)
-    all_clusters_ordered = db.query(HotspotCluster).all()
+    all_clusters_ordered = genuine_clusters_query(db).all()
 
     sorted_clusters = sorted(all_clusters_ordered, key=lambda x: (x.risk_score, x.max_frp), reverse=True)
     results = []
@@ -928,7 +954,7 @@ def update_admin_incident_status(cluster_id: int, req: GovernmentStatusUpdate, a
         if cluster_id in disp_to_id:
             real_id = disp_to_id[cluster_id]
             cluster = db.query(HotspotCluster).filter(HotspotCluster.id == real_id).first()
-    if not cluster:
+    if not cluster or is_synthetic_cluster(cluster):
         raise HTTPException(status_code=404, detail="Hotspot cluster not found")
 
     old_st = cluster.government_status
@@ -975,13 +1001,14 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
 
     raw_count = db.query(RawHotspot).count()
     latest_raw = db.query(RawHotspot).order_by(RawHotspot.acquisition_date.desc()).first()
-    cluster_count = db.query(HotspotCluster).count()
-    high_risk_count = db.query(HotspotCluster).filter(HotspotCluster.risk_score > 70.0).count()
+    cluster_count = genuine_clusters_query(db).count()
+    synthetic_count = count_synthetic_clusters(db)
+    high_risk_count = genuine_clusters_query(db).filter(HotspotCluster.risk_score > 70.0).count()
     facility_count = db.query(IndustrialFacility).count()
     feedback_count = db.query(FeedbackLog).count()
-    gov_action_count = db.query(HotspotCluster).filter(HotspotCluster.government_status != "UNACKNOWLEDGED").count()
-    resolved_count = db.query(HotspotCluster).filter(HotspotCluster.government_status == "RESOLVED").count()
-    dispatched_count = db.query(HotspotCluster).filter(HotspotCluster.government_status == "DISPATCHED").count()
+    gov_action_count = genuine_clusters_query(db).filter(HotspotCluster.government_status != "UNACKNOWLEDGED").count()
+    resolved_count = genuine_clusters_query(db).filter(HotspotCluster.government_status == "RESOLVED").count()
+    dispatched_count = genuine_clusters_query(db).filter(HotspotCluster.government_status == "DISPATCHED").count()
     pending_count = cluster_count - resolved_count
 
     # ML Model status
@@ -1021,7 +1048,8 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
             "pending_incidents": pending_count,
             "resolved_incidents": resolved_count,
             "dispatched_incidents": dispatched_count,
-            "high_risk_incidents": high_risk_count
+            "high_risk_incidents": high_risk_count,
+            "synthetic_excluded_count": synthetic_count
         },
         "data_ingestion": {
             "raw_hotspots_count": raw_count,
@@ -1029,6 +1057,7 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
             "last_successful_ingestion": latest_run.completed_at.isoformat() if latest_run and latest_run.completed_at else None,
             "last_ingestion_status": latest_run.status if latest_run else "NEVER_EXECUTED_IN_CURRENT_DB",
             "clusters_count": cluster_count,
+            "synthetic_excluded_count": synthetic_count,
             "high_risk_anomalies": high_risk_count,
             "facilities_tracked": facility_count,
             "auto_sync_interval": "3 minutes" if AGNI_ENABLE_BACKGROUND_SCAN else "Manual On-Demand (/api/scan)"
@@ -1048,7 +1077,7 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
 
 @app.get("/api/admin/audit-logs")
 def get_admin_audit_logs(admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
-    all_clusters_ordered = db.query(HotspotCluster).order_by(HotspotCluster.id.asc()).all()
+    all_clusters_ordered = genuine_clusters_query(db).order_by(HotspotCluster.id.asc()).all()
     id_to_disp = {c.id: idx + 1 for idx, c in enumerate(all_clusters_ordered)}
 
     logs = []
@@ -1079,7 +1108,7 @@ def get_admin_audit_logs(admin_user: User = Depends(require_roles(["ADMIN"])), d
         })
 
     # 3. Government Action logs
-    gov_clusters = db.query(HotspotCluster).filter(HotspotCluster.acknowledged_at.isnot(None)).order_by(HotspotCluster.acknowledged_at.desc()).limit(40).all()
+    gov_clusters = genuine_clusters_query(db).filter(HotspotCluster.acknowledged_at.isnot(None)).order_by(HotspotCluster.acknowledged_at.desc()).limit(40).all()
     for gc in gov_clusters:
         logs.append({
             "id": f"gov-{gc.id}",
@@ -1215,7 +1244,7 @@ def update_admin_settings(payload: AdminSettingsPayload, admin_user: User = Depe
 @app.get("/api/government/incidents")
 def list_government_incidents(gov_user: User = Depends(require_roles(["GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
     id_to_disp, _ = get_display_id_map(db)
-    all_clusters_ordered = db.query(HotspotCluster).all()
+    all_clusters_ordered = genuine_clusters_query(db).all()
 
     # Sort by priority/severity: high risk first
     sorted_clusters = sorted(all_clusters_ordered, key=lambda x: (x.risk_score, x.max_frp), reverse=True)
@@ -1282,7 +1311,7 @@ def list_government_incidents(gov_user: User = Depends(require_roles(["GOVERNMEN
 def get_government_audit_history(gov_user: User = Depends(require_roles(["GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
     id_to_disp, _ = get_display_id_map(db)
 
-    clusters = db.query(HotspotCluster).filter(
+    clusters = genuine_clusters_query(db).filter(
         HotspotCluster.acknowledged_at.isnot(None)
     ).order_by(HotspotCluster.acknowledged_at.desc()).limit(50).all()
 
@@ -1307,7 +1336,7 @@ def update_incident_status(cluster_id: int, req: GovernmentStatusUpdate, gov_use
         if cluster_id in disp_to_id:
             real_id = disp_to_id[cluster_id]
             cluster = db.query(HotspotCluster).filter(HotspotCluster.id == real_id).first()
-    if not cluster:
+    if not cluster or is_synthetic_cluster(cluster):
         raise HTTPException(status_code=404, detail="Hotspot cluster not found")
 
     cluster.government_status = req.status.upper()
@@ -1335,7 +1364,7 @@ def update_incident_status(cluster_id: int, req: GovernmentStatusUpdate, gov_use
 @app.get("/api/government/dispatches")
 def list_government_dispatches(gov_user: User = Depends(require_roles(["GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
     id_to_disp, _ = get_display_id_map(db)
-    all_clusters_ordered = db.query(HotspotCluster).all()
+    all_clusters_ordered = genuine_clusters_query(db).all()
 
     dispatched_clusters = [c for c in all_clusters_ordered if c.government_status in ("DISPATCHED", "RESOLVED") or (c.government_notes and "Unit" in c.government_notes)]
 
@@ -1375,7 +1404,7 @@ def create_government_dispatch(req: GovernmentDispatchCreate, gov_user: User = D
         if req.cluster_id in disp_to_id:
             real_id = disp_to_id[req.cluster_id]
             cluster = db.query(HotspotCluster).filter(HotspotCluster.id == real_id).first()
-    if not cluster:
+    if not cluster or is_synthetic_cluster(cluster):
         raise HTTPException(status_code=404, detail="Hotspot cluster not found")
 
     assigned = req.assigned_units or req.unit_name or "District Quick Response Fire Unit"
@@ -1415,7 +1444,7 @@ class BroadcastAlertRequest(BaseModel):
 
 def build_system_alerts(db: Session):
     id_to_disp, _ = get_display_id_map(db)
-    all_clusters_ordered = db.query(HotspotCluster).all()
+    all_clusters_ordered = genuine_clusters_query(db).all()
 
     # Top anomalies sorted by risk score
     ranked_clusters = sorted(all_clusters_ordered, key=lambda x: (x.risk_score or 0), reverse=True)
@@ -1501,7 +1530,7 @@ def mark_alert_read(alert_id: str, current_user: User = Depends(require_roles(["
 
 @app.post("/api/alerts/mark-all-read")
 def mark_all_alerts_read(current_user: User = Depends(require_roles(["ANALYST", "GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
-    all_clusters = db.query(HotspotCluster).all()
+    all_clusters = genuine_clusters_query(db).all()
     for c in all_clusters:
         _read_gov_alerts.add(f"alert-cluster-{c.id}")
     return {"status": "success", "message": "All alerts marked as read."}
@@ -1517,7 +1546,7 @@ def mark_government_alert_read(alert_id: str, gov_user: User = Depends(require_r
 
 @app.post("/api/government/alerts/mark-all-read")
 def mark_all_government_alerts_read(gov_user: User = Depends(require_roles(["GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
-    all_clusters = db.query(HotspotCluster).all()
+    all_clusters = genuine_clusters_query(db).all()
     for c in all_clusters:
         _read_gov_alerts.add(f"alert-cluster-{c.id}")
     return {"status": "success", "message": "All official alerts marked as read."}
@@ -1586,7 +1615,7 @@ def get_admin_alerts_list(admin_user: User = Depends(require_roles(["ADMIN"])), 
 @app.post("/api/government/reports/generate")
 def generate_government_report(req: GovernmentReportFilter, gov_user: User = Depends(require_roles(["GOVERNMENT_AUTHORITY", "ADMIN"])), db: Session = Depends(get_db)):
     id_to_disp, _ = get_display_id_map(db)
-    all_clusters_ordered = db.query(HotspotCluster).all()
+    all_clusters_ordered = genuine_clusters_query(db).all()
 
     filtered = all_clusters_ordered
     if req.scope == "CRITICAL":
@@ -1825,7 +1854,7 @@ def generate_government_report_pdf(req: GovernmentReportFilter, gov_user: User =
 @app.post("/api/feedback")
 def submit_human_verification(fb: FeedbackCreate, current_user: User = Depends(require_roles(["ANALYST", "ADMIN"])), db: Session = Depends(get_db)):
     cluster = db.query(HotspotCluster).filter(HotspotCluster.id == fb.cluster_id).first()
-    if not cluster:
+    if not cluster or is_synthetic_cluster(cluster):
         raise HTTPException(status_code=404, detail="Hotspot cluster not found")
 
     dec = fb.decision.lower() if fb.decision else "confirmed"
@@ -1876,8 +1905,9 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         return cached_resp
 
     raw_count = db.query(RawHotspot).count()
-    cluster_count = db.query(HotspotCluster).count()
-    high_risk_count = db.query(HotspotCluster).filter(HotspotCluster.risk_score > 70.0).count()
+    cluster_count = genuine_clusters_query(db).count()
+    synthetic_excluded_count = count_synthetic_clusters(db)
+    high_risk_count = genuine_clusters_query(db).filter(HotspotCluster.risk_score > 70.0).count()
     verified_count = db.query(FeedbackLog).count()
     facility_count = db.query(IndustrialFacility).count()
     model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
@@ -1897,6 +1927,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
     res = {
         "total_raw_detections": raw_count,
         "total_clusters": cluster_count,
+        "synthetic_excluded_count": synthetic_excluded_count,
         "high_risk_anomalies": high_risk_count,
         "verified_human_labels": verified_count,
         "industrial_facilities_tracked": facility_count,
@@ -1920,14 +1951,14 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
 # --- MACHINE LEARNING INSIGHTS & EXPLAINABILITY TELEMETRY ---
 @app.get("/api/ml/overview")
 def get_ml_overview(db: Session = Depends(get_db)):
-    cluster_count = db.query(HotspotCluster).count()
+    cluster_count = genuine_clusters_query(db).count()
     verified_count = db.query(FeedbackLog).count()
     model_path = "model/artifacts/rf_model.pkl"
     model_trained = os.path.exists(model_path) and verified_count >= 5
 
     # Real class distribution from clusters
     class_counts = {}
-    for r in db.query(HotspotCluster.predicted_class, func.count(HotspotCluster.id)).group_by(HotspotCluster.predicted_class).all():
+    for r in apply_genuine_cluster_filter(db.query(HotspotCluster.predicted_class, func.count(HotspotCluster.id))).group_by(HotspotCluster.predicted_class).all():
         if r[0]:
             class_counts[r[0]] = r[1]
 
@@ -2077,7 +2108,7 @@ def list_clusters(
     if cached_resp:
         return cached_resp
 
-    query = db.query(HotspotCluster).options(defer(HotspotCluster.evidence_json))
+    query = genuine_clusters_query(db).options(defer(HotspotCluster.evidence_json))
 
     if risk_threshold > 0.0:
         query = query.filter(HotspotCluster.risk_score >= risk_threshold)
@@ -2244,12 +2275,14 @@ def list_clusters(
 @app.get("/api/hotspots/{cluster_id}")
 def get_cluster_detail(cluster_id: int, db: Session = Depends(get_db)):
     cluster = db.query(HotspotCluster).options(selectinload(HotspotCluster.hotspots).defer(RawHotspot.raw_json)).filter(HotspotCluster.id == cluster_id).first()
+    if is_synthetic_cluster(cluster):
+        raise HTTPException(status_code=404, detail="Hotspot cluster not found")
     if not cluster:
         id_to_disp, disp_to_id = get_display_id_map(db)
         if cluster_id in disp_to_id:
             real_id = disp_to_id[cluster_id]
             cluster = db.query(HotspotCluster).options(selectinload(HotspotCluster.hotspots).defer(RawHotspot.raw_json)).filter(HotspotCluster.id == real_id).first()
-    if not cluster:
+    if not cluster or is_synthetic_cluster(cluster):
         raise HTTPException(status_code=404, detail="Hotspot cluster not found")
 
     id_to_display, _ = get_display_id_map(db)
@@ -2370,16 +2403,17 @@ def list_facilities(db: Session = Depends(get_db)):
     return Response(content=json_bytes, media_type="application/json")
 
 @app.post("/api/scan")
-async def trigger_pipeline_scan(admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
+async def trigger_pipeline_scan(days: int = 2, admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
+    safe_days = max(1, min(10, int(days)))
     try:
-        res = await asyncio.to_thread(run_pipeline_scan_worker, f"admin:{admin_user.username}")
+        res = await asyncio.to_thread(run_pipeline_scan_worker, f"admin:{admin_user.username}", safe_days)
         if res.get("status") == "busy":
             return {
                 "status": "in_progress",
                 "message": "A NASA FIRMS pipeline scan is currently running in the background.",
                 "real_firms_hotspots_retrieved": 0,
                 "new_hotspots_stored": 0,
-                "clusters_processed": db.query(HotspotCluster).count(),
+                "clusters_processed": genuine_clusters_query(db).count(),
                 "high_risk_alerts_triggered": 0
             }
         if res.get("status") == "error":

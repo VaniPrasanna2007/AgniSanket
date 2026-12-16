@@ -53,13 +53,14 @@ class TestPerformanceHardening(unittest.TestCase):
         print(f"[PASS] Strict High-Risk rule (> 70.0) verified. High risk count: {high_risk_db}.")
 
     def test_api_hotspots_contract_compatibility(self):
-        """Verify /api/hotspots returns ALL clusters in DB without truncation with required keys."""
-        from api.main import list_clusters
-        expected_total = self.db.query(func.count(HotspotCluster.id)).scalar()
+        """Verify /api/hotspots returns ALL genuine clusters in DB without truncation with required keys."""
+        from api.main import list_clusters, genuine_clusters_query
+        expected_total = genuine_clusters_query(self.db).count()
         resp = list_clusters(risk_threshold=0.0, db=self.db)
         
         data = json.loads(resp.body.decode('utf-8'))
-        self.assertEqual(len(data), expected_total, f"API must return all {expected_total} clusters without truncation, got {len(data)}")
+        self.assertEqual(len(data), expected_total, f"API must return all {expected_total} genuine clusters without truncation, got {len(data)}")
+        self.assertFalse(any(row.get("cluster_key") == "test_high_risk_key" for row in data), "Synthetic test_high_risk_key must be excluded")
 
         sample = data[0]
         required_keys = [
