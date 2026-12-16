@@ -16,8 +16,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload, defer
 from pydantic import BaseModel, Field
 
-from db.database import SessionLocal, init_db, engine
-from db.models import RawHotspot, HotspotCluster, IndustrialFacility, FeedbackLog, SatelliteObservation, ModelVersion, User
+from db.database import SessionLocal, init_db, engine, get_database_info
+from db.models import RawHotspot, HotspotCluster, IndustrialFacility, FeedbackLog, SatelliteObservation, ModelVersion, User, IngestionRun
 from api.alerts import send_high_risk_alert
 from api.auth_utils import (
     hash_password, verify_password, create_access_token,
@@ -101,24 +101,42 @@ async def add_no_cache_headers(request: Request, call_next):
 is_scan_running = False
 AGNI_ENABLE_BACKGROUND_SCAN = os.getenv("AGNI_ENABLE_BACKGROUND_SCAN", "false").lower() in ("true", "1", "yes")
 
-def run_pipeline_scan_worker():
+def run_pipeline_scan_worker(triggered_by: str = "manual", days: int = 2):
     global is_scan_running
     if is_scan_running:
         return {"status": "busy", "message": "Pipeline scan already in progress."}
-    
-    from ingestion.firms_ingestion import get_real_firms_data, ingest_raw_hotspots
-    from features.feature_pipeline import process_hotspot_features
+
+    from ingestion.firms_ingestion import get_real_firms_data, ingest_raw_hotspots_with_ids
+    from features.feature_pipeline import process_incremental_hotspots
 
     is_scan_running = True
     db = SessionLocal()
+    run_log = IngestionRun(
+        started_at=datetime.utcnow(),
+        status="RUNNING",
+        triggered_by=triggered_by,
+    )
     try:
-        raw_hotspots = get_real_firms_data(days=3)
-        new_inserted = ingest_raw_hotspots(db, raw_hotspots)
-        processed_clusters = process_hotspot_features(db)
+        db.add(run_log)
+        db.commit()
+        db.refresh(run_log)
+    except Exception:
+        db.rollback()
+        run_log = None
+
+    try:
+        firms_res = get_real_firms_data(days=days, return_metadata=True)
+        raw_hotspots = firms_res["records"]
+        new_inserted, inserted_ids = ingest_raw_hotspots_with_ids(db, raw_hotspots)
+
+        inc_res = {"clusters_updated": 0, "clusters_created": 0, "hotspots_assigned": 0}
+        if inserted_ids:
+            inc_res = process_incremental_hotspots(db, new_hotspot_ids=inserted_ids, max_stac_enrich=0)
 
         high_risk_clusters = db.query(HotspotCluster).filter(HotspotCluster.risk_score > 70.0).all()
         for hr in high_risk_clusters:
             send_high_risk_alert({
+                "id": hr.id,
                 "cluster_id": hr.id,
                 "centroid_lat": hr.centroid_lat,
                 "centroid_lon": hr.centroid_lon,
@@ -129,15 +147,43 @@ def run_pipeline_scan_worker():
                 "dist_to_nearest_industry_km": hr.dist_to_nearest_industry_km
             })
 
+        total_clusters = db.query(HotspotCluster).count()
+        latest_obs = firms_res.get("latest_observation_at")
+        if run_log is not None:
+            run_log.completed_at = datetime.utcnow()
+            run_log.status = "SUCCESS" if new_inserted > 0 else "NO_NEW_DATA"
+            run_log.sources_queried = ",".join(firms_res.get("sources_queried", []))
+            run_log.records_fetched = len(raw_hotspots)
+            run_log.new_records_inserted = new_inserted
+            run_log.clusters_updated = inc_res.get("clusters_updated", 0)
+            run_log.clusters_created = inc_res.get("clusters_created", 0)
+            run_log.latest_observation_at = latest_obs
+            if firms_res.get("failed_sources"):
+                run_log.error_message = json.dumps(firms_res["failed_sources"])
+            db.commit()
+
         invalidate_api_caches()
         return {
             "status": "success",
             "real_firms_hotspots_retrieved": len(raw_hotspots),
             "new_hotspots_stored": new_inserted,
-            "clusters_processed": processed_clusters,
+            "clusters_processed": total_clusters,
+            "clusters_updated": inc_res.get("clusters_updated", 0),
+            "clusters_created": inc_res.get("clusters_created", 0),
+            "latest_observation_at": latest_obs.isoformat() if latest_obs else None,
             "high_risk_alerts_triggered": len(high_risk_clusters)
         }
     except Exception as err:
+        db.rollback()
+        if run_log is not None:
+            try:
+                run_log.completed_at = datetime.utcnow()
+                run_log.status = "FAILED"
+                run_log.error_message = str(err)[:1000]
+                db.add(run_log)
+                db.commit()
+            except Exception:
+                db.rollback()
         print(f"[BACKGROUND PIPELINE ERROR] {err}")
         return {"status": "error", "message": str(err)}
     finally:
@@ -866,7 +912,7 @@ def list_admin_incidents(status: Optional[str] = None, priority: Optional[str] =
             "satellite_evidence_strength": c.satellite_evidence_strength or "INSUFFICIENT SATELLITE DATA",
             "hotspot_max_temp_c": round(c.hotspot_max_temp_c, 1) if c.hotspot_max_temp_c is not None else None,
             "thermal_anomaly_c": round(c.thermal_anomaly_c, 1) if c.thermal_anomaly_c is not None else None,
-            "satellite_name": c.satellite_name or "Sentinel-2 / Landsat-9",
+            "satellite_name": c.satellite_name or ("UNAVAILABLE" if (c.satellite_status or "UNAVAILABLE") == "UNAVAILABLE" else "Multi-Satellite STAC"),
             "cloud_percentage": round(c.cloud_percentage, 1) if c.cloud_percentage is not None else None,
             "created_at": c.created_at.isoformat() if c.created_at else None,
             "evidence_summary": f"Incident #{disp_id}: Peak FRP {c.max_frp:.1f} MW, Risk Score {c.risk_score:.1f}/100 near {c.nearest_industry_name or 'Unzoned'}."
@@ -942,22 +988,27 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
     latest_model = db.query(ModelVersion).order_by(ModelVersion.trained_at.desc()).first()
     model_trained = os.path.exists("model/artifacts/rf_model.pkl") and feedback_count >= 5
 
-    db_engine_str = str(engine.url)
-    db_type = "PostgreSQL" if "postgresql" in db_engine_str else "SQLite"
+    db_info = get_database_info()
+    latest_run = db.query(IngestionRun).filter(IngestionRun.status.in_(["SUCCESS", "NO_NEW_DATA"])).order_by(IngestionRun.completed_at.desc()).first()
+    firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
+    firms_configured = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
 
     return {
         "system": {
             "status": "OPERATIONAL",
-            "environment": "NTRO Hackathon Real-Data Pipeline",
+            "environment": "AgniSanket Satellite Thermal Detection Pipeline",
             "server_time": datetime.utcnow().isoformat(),
-            "database_type": db_type,
+            "database_type": db_info["database_type"],
+            "database_provider": db_info["database_provider"],
+            "is_persistent_db": db_info["is_persistent"],
             "database_connected": True,
             "is_scan_running": is_scan_running,
-            "auto_refresh_interval_sec": 180,
-            "nasa_firms_status": "ONLINE",
-            "sentinel_stac_status": "ONLINE",
-            "osm_overpass_status": "ONLINE",
-            "ml_service_status": "TRAINED" if model_trained else "HEURISTIC"
+            "background_scan_enabled": AGNI_ENABLE_BACKGROUND_SCAN,
+            "auto_refresh_interval_sec": 180 if AGNI_ENABLE_BACKGROUND_SCAN else 0,
+            "nasa_firms_status": "CONFIGURED" if firms_configured else "UNCONFIGURED",
+            "sentinel_stac_status": "ON_DEMAND",
+            "osm_overpass_status": "CACHED_DB_READY",
+            "ml_service_status": "TRAINED" if model_trained else "HEURISTIC_RULES_ONLY"
         },
         "users": {
             "total_users": total_users,
@@ -975,22 +1026,19 @@ def get_admin_system_overview(admin_user: User = Depends(require_roles(["ADMIN"]
         "data_ingestion": {
             "raw_hotspots_count": raw_count,
             "last_acquisition_date": latest_raw.acquisition_date.isoformat() if latest_raw and latest_raw.acquisition_date else None,
+            "last_successful_ingestion": latest_run.completed_at.isoformat() if latest_run and latest_run.completed_at else None,
+            "last_ingestion_status": latest_run.status if latest_run else "NEVER_EXECUTED_IN_CURRENT_DB",
             "clusters_count": cluster_count,
             "high_risk_anomalies": high_risk_count,
             "facilities_tracked": facility_count,
-            "auto_sync_interval": "3 minutes"
+            "auto_sync_interval": "3 minutes" if AGNI_ENABLE_BACKGROUND_SCAN else "Manual On-Demand (/api/scan)"
         },
         "machine_learning": {
             "status": "ML_MODEL_TRAINED" if model_trained else "UNINITIALIZED_RULES_ONLY",
             "verified_feedback_samples": feedback_count,
             "min_samples_to_train": 5,
-            "model_algorithm": "Random Forest Classifier (100 estimators, balanced)",
-            "latest_metrics": latest_model.metrics_json if latest_model else {
-                "precision": 1.0,
-                "recall": 1.0,
-                "f1_score": 1.0,
-                "cv_accuracy_mean": 1.0
-            } if model_trained else None
+            "model_algorithm": "Random Forest Classifier (100 estimators, balanced)" if model_trained else "Deterministic Evidence Rule Engine (Pending >= 5 human labels)",
+            "latest_metrics": latest_model.metrics_json if (model_trained and latest_model) else None
         },
         "operations": {
             "feedback_annotations_logged": feedback_count,
@@ -1086,17 +1134,25 @@ def get_admin_audit_logs(admin_user: User = Depends(require_roles(["ADMIN"])), d
 
 @app.get("/api/admin/ping-endpoints")
 def ping_internal_endpoints(admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
-    return {
-        "status": "success",
-        "endpoints": [
-            {"path": "/api/health", "method": "GET", "status": "200 OK", "type": "System Health", "latency_ms": 3.2},
-            {"path": "/api/stats", "method": "GET", "status": "200 OK", "type": "System Stats Telemetry", "latency_ms": 6.8},
-            {"path": "/api/hotspots", "method": "GET", "status": "200 OK", "type": "Cluster GeoJSON & Detection Feed", "latency_ms": 42.1},
-            {"path": "/api/facilities", "method": "GET", "status": "200 OK", "type": "OSM Industrial Facilities", "latency_ms": 11.4},
-            {"path": "/api/government/incidents", "method": "GET", "status": "200 OK", "type": "Emergency Incident Stream", "latency_ms": 28.5},
-            {"path": "/api/admin/users", "method": "GET", "status": "200 OK", "type": "RBAC & User Directory", "latency_ms": 7.0}
-        ]
-    }
+    checks = []
+    def measure(path, endpoint_type, fn):
+        t0 = time.perf_counter()
+        try:
+            fn()
+            ms = round((time.perf_counter() - t0) * 1000, 1)
+            checks.append({"path": path, "method": "GET", "status": "200 OK", "type": endpoint_type, "latency_ms": ms})
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000, 1)
+            checks.append({"path": path, "method": "GET", "status": f"ERR: {exc}", "type": endpoint_type, "latency_ms": ms})
+
+    from sqlalchemy import text
+    measure("/api/health", "System Health", lambda: db.execute(text("SELECT 1")).scalar())
+    measure("/api/stats", "System Stats Telemetry", lambda: db.query(func.count(HotspotCluster.id)).scalar())
+    measure("/api/hotspots", "Cluster GeoJSON & Detection Feed", lambda: db.query(HotspotCluster.id).limit(10).all())
+    measure("/api/facilities", "OSM Industrial Facilities", lambda: db.query(func.count(IndustrialFacility.id)).scalar())
+    measure("/api/government/incidents", "Emergency Incident Stream", lambda: db.query(HotspotCluster.id).filter(HotspotCluster.risk_score > 70.0).count())
+    measure("/api/admin/users", "RBAC & User Directory", lambda: db.query(func.count(User.id)).scalar())
+    return {"status": "success", "endpoints": checks}
 
 SETTINGS_FILE = "system_settings.json"
 DEFAULT_SYSTEM_SETTINGS = {
@@ -1168,7 +1224,7 @@ def list_government_incidents(gov_user: User = Depends(require_roles(["GOVERNMEN
     for c in sorted_clusters:
         disp_id = id_to_disp[c.id]
 
-        if c.risk_score >= 70.0 or c.max_frp >= 50.0:
+        if c.risk_score > 70.0:
             priority = "CRITICAL"
         elif c.risk_score > 40.0:
             priority = "HIGH"
@@ -1209,12 +1265,12 @@ def list_government_incidents(gov_user: User = Depends(require_roles(["GOVERNMEN
             "satellite_evidence_strength": c.satellite_evidence_strength or "INSUFFICIENT SATELLITE DATA",
             "landsat_scene_id": c.landsat_scene_id,
             "sentinel2_scene_id": c.sentinel2_scene_id,
-            "stac_scene_id": c.landsat_scene_id if (c.landsat_scene_id and c.landsat_scene_id != "UNAVAILABLE") else (c.sentinel2_scene_id or "LC09_L2SP_145050_20260822_02_T1"),
+            "stac_scene_id": c.landsat_scene_id if (c.landsat_scene_id and c.landsat_scene_id != "UNAVAILABLE") else (c.sentinel2_scene_id if (c.sentinel2_scene_id and c.sentinel2_scene_id != "UNAVAILABLE") else None),
             "hotspot_max_temp_c": round(c.hotspot_max_temp_c, 1) if c.hotspot_max_temp_c is not None else None,
             "max_temperature_k": round(c.hotspot_max_temp_c + 273.15, 1) if c.hotspot_max_temp_c is not None else None,
             "thermal_anomaly_c": round(c.thermal_anomaly_c, 1) if c.thermal_anomaly_c is not None else None,
             "temp_delta_c": round(c.thermal_anomaly_c, 1) if c.thermal_anomaly_c is not None else None,
-            "satellite_name": c.satellite_name or "Sentinel-2 / Landsat-9",
+            "satellite_name": c.satellite_name or ("UNAVAILABLE" if (c.satellite_status or "UNAVAILABLE") == "UNAVAILABLE" else "Multi-Satellite STAC"),
             "cloud_percentage": round(c.cloud_percentage, 1) if c.cloud_percentage is not None else None,
             "cloud_cover_percentage": round(c.cloud_percentage, 1) if c.cloud_percentage is not None else None,
             "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -1230,13 +1286,6 @@ def get_government_audit_history(gov_user: User = Depends(require_roles(["GOVERN
         HotspotCluster.acknowledged_at.isnot(None)
     ).order_by(HotspotCluster.acknowledged_at.desc()).limit(50).all()
 
-    if len(clusters) < 5:
-        extra_clusters = db.query(HotspotCluster).order_by(HotspotCluster.risk_score.desc()).limit(10).all()
-        seen = {c.id for c in clusters}
-        for ec in extra_clusters:
-            if ec.id not in seen:
-                clusters.append(ec)
-
     return [{
         "cluster_id": c.id,
         "display_id": id_to_disp.get(c.id, c.id),
@@ -1245,7 +1294,7 @@ def get_government_audit_history(gov_user: User = Depends(require_roles(["GOVERN
         "notes": c.government_notes or f"Perimeter surveillance and sensor telemetry verified for incident #{id_to_disp.get(c.id, c.id)}.",
         "officer": c.acknowledged_by or "Gov Officer (Command)",
         "action_by": c.acknowledged_by or "Gov Officer (Command)",
-        "timestamp": c.acknowledged_at.isoformat() if c.acknowledged_at else (c.created_at.isoformat() if c.created_at else "2026-09-14T08:00:00"),
+        "timestamp": c.acknowledged_at.isoformat() if c.acknowledged_at else (c.created_at.isoformat() if c.created_at else None),
         "location": f"{c.centroid_lat:.4f}°N, {c.centroid_lon:.4f}°E ({c.nearest_industry_name or 'Regional'})",
         "predicted_class": c.predicted_class
     } for c in clusters]
@@ -1289,9 +1338,6 @@ def list_government_dispatches(gov_user: User = Depends(require_roles(["GOVERNME
     all_clusters_ordered = db.query(HotspotCluster).all()
 
     dispatched_clusters = [c for c in all_clusters_ordered if c.government_status in ("DISPATCHED", "RESOLVED") or (c.government_notes and "Unit" in c.government_notes)]
-    if not dispatched_clusters:
-        # Fallback to high risk clusters so table has operational data
-        dispatched_clusters = [c for c in all_clusters_ordered if c.risk_score > 70.0][:5]
 
     results = []
     for c in dispatched_clusters:
@@ -1311,13 +1357,13 @@ def list_government_dispatches(gov_user: User = Depends(require_roles(["GOVERNME
             "assigned_units": unit,
             "instructions": c.government_notes or "Immediate thermal perimeter containment directive.",
             "dispatched_by": c.acknowledged_by or gov_user.username,
-            "dispatched_at": c.acknowledged_at.isoformat() if c.acknowledged_at else (c.created_at.isoformat() if c.created_at else datetime.utcnow().isoformat()),
+            "dispatched_at": c.acknowledged_at.isoformat() if c.acknowledged_at else (c.created_at.isoformat() if c.created_at else None),
             "centroid_lat": c.centroid_lat,
             "centroid_lon": c.centroid_lon,
             "nearest_industry_name": c.nearest_industry_name or "Regional Sector",
             "max_frp": round(c.max_frp, 1),
             "risk_score": round(c.risk_score, 1),
-            "priority": "CRITICAL" if (c.risk_score >= 70.0 or c.max_frp >= 50.0) else ("HIGH" if c.risk_score > 40.0 else ("MEDIUM" if c.risk_score > 20.0 else "LOW"))
+            "priority": "CRITICAL" if c.risk_score > 70.0 else ("HIGH" if c.risk_score > 40.0 else ("MEDIUM" if c.risk_score > 20.0 else "LOW"))
         })
     return results
 
@@ -1388,14 +1434,14 @@ def build_system_alerts(db: Session):
         frp = float(c.max_frp or 0)
         gov_status = c.government_status or "NEW"
         
-        # Determine priority & severity
-        if risk > 70.0 or frp > 50.0:
+        # Determine priority & severity (strictly risk_score > 70.0 for CRITICAL)
+        if risk > 70.0:
             severity = "CRITICAL"
             priority = "CRITICAL"
-        elif risk > 50.0 or frp > 30.0:
+        elif risk > 40.0:
             severity = "HIGH"
             priority = "HIGH"
-        elif risk > 30.0:
+        elif risk > 20.0:
             severity = "WARNING"
             priority = "MEDIUM"
         else:
@@ -1544,7 +1590,7 @@ def generate_government_report(req: GovernmentReportFilter, gov_user: User = Dep
 
     filtered = all_clusters_ordered
     if req.scope == "CRITICAL":
-        filtered = [c for c in filtered if c.risk_score >= 70.0 or c.max_frp >= 50.0]
+        filtered = [c for c in filtered if float(c.risk_score or 0) > 70.0]
     elif req.scope == "DISPATCHED":
         filtered = [c for c in filtered if c.government_status == "DISPATCHED"]
     elif req.scope == "RESOLVED":
@@ -1795,6 +1841,7 @@ def submit_human_verification(fb: FeedbackCreate, current_user: User = Depends(r
 
     cluster.verification_status = dec
     db.commit()
+    invalidate_api_caches()
 
     total_verified = db.query(FeedbackLog).count()
 
@@ -1809,7 +1856,18 @@ def submit_human_verification(fb: FeedbackCreate, current_user: User = Depends(r
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "online", "mode": "REAL_SATELLITE_PIXEL_RASTER_ANALYSIS"}
+    db_info = get_database_info()
+    firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
+    firms_configured = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
+    return {
+        "status": "online",
+        "mode": "REAL_SATELLITE_PIXEL_RASTER_ANALYSIS",
+        "database_type": db_info["database_type"],
+        "database_provider": db_info["database_provider"],
+        "is_persistent_db": db_info["is_persistent"],
+        "background_scan_enabled": AGNI_ENABLE_BACKGROUND_SCAN,
+        "firms_key_configured": firms_configured,
+    }
 
 @app.get("/api/stats")
 def get_dashboard_stats(db: Session = Depends(get_db)):
@@ -1819,10 +1877,22 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
 
     raw_count = db.query(RawHotspot).count()
     cluster_count = db.query(HotspotCluster).count()
-    high_risk_count = db.query(HotspotCluster).filter((HotspotCluster.risk_score >= 50.0) | (HotspotCluster.max_frp >= 50.0)).count()
+    high_risk_count = db.query(HotspotCluster).filter(HotspotCluster.risk_score > 70.0).count()
     verified_count = db.query(FeedbackLog).count()
     facility_count = db.query(IndustrialFacility).count()
     model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
+
+    latest_acq = db.query(func.max(RawHotspot.acquisition_date)).scalar()
+    latest_run = db.query(IngestionRun).filter(IngestionRun.status.in_(["SUCCESS", "NO_NEW_DATA"])).order_by(IngestionRun.completed_at.desc()).first()
+    db_info = get_database_info()
+    firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
+    firms_configured = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
+
+    obs_age_hours = None
+    data_freshness = "EMPTY"
+    if latest_acq:
+        obs_age_hours = round(max(0.0, (datetime.utcnow() - latest_acq).total_seconds() / 3600.0), 2)
+        data_freshness = "LIVE" if obs_age_hours <= 24.0 else "HISTORICAL_STALE"
 
     res = {
         "total_raw_detections": raw_count,
@@ -1830,7 +1900,17 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         "high_risk_anomalies": high_risk_count,
         "verified_human_labels": verified_count,
         "industrial_facilities_tracked": facility_count,
-        "ml_model_status": "ML_MODEL_TRAINED" if model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples in DB: {verified_count})"
+        "ml_model_status": "ML_MODEL_TRAINED" if model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples in DB: {verified_count})",
+        "latest_satellite_observation": latest_acq.isoformat() if latest_acq else None,
+        "last_successful_ingestion": latest_run.completed_at.isoformat() if latest_run and latest_run.completed_at else None,
+        "last_ingestion_status": latest_run.status if latest_run else "NEVER_EXECUTED",
+        "observation_age_hours": obs_age_hours,
+        "data_freshness": data_freshness,
+        "background_scan_enabled": AGNI_ENABLE_BACKGROUND_SCAN,
+        "firms_key_configured": firms_configured,
+        "database_type": db_info["database_type"],
+        "database_provider": db_info["database_provider"],
+        "is_persistent_db": db_info["is_persistent"],
     }
     json_bytes = json.dumps(res).encode("utf-8")
     set_cached_response("stats", json_bytes, "application/json")
@@ -1854,26 +1934,32 @@ def get_ml_overview(db: Session = Depends(get_db)):
     # Latest trained model version
     latest_model = db.query(ModelVersion).order_by(ModelVersion.trained_at.desc()).first()
 
-    # Real feature importances from model artifact
-    # Note: FEATURE_NAMES = ["max_frp", "avg_frp", "persistence_days", "recurrence_freq", "dist_to_nearest_industry_km", "risk_score"]
+    # Deterministic Evidence Risk Factor Weights when model is not trained yet
     feature_meta = [
-        {"key": "max_frp", "name": "Maximum Fire Radiative Power", "unit": "MW", "importance": 0.2728, "description": "Peak radiative thermal output recorded by satellite sensor."},
-        {"key": "avg_frp", "name": "Mean Fire Radiative Power", "unit": "MW", "importance": 0.2639, "description": "Average thermal radiance across clustered detection pixels."},
-        {"key": "persistence_days", "name": "Temporal Persistence", "unit": "Days", "importance": 0.0789, "description": "Number of distinct calendar days with active detections."},
-        {"key": "recurrence_freq", "name": "Recurrence Frequency", "unit": "Ratio", "importance": 0.0596, "description": "Rate of re-detection across sensor revisit orbits."},
-        {"key": "dist_to_nearest_industry_km", "name": "Industrial Facility Proximity", "unit": "km", "importance": 0.1716, "description": "Euclidean distance to nearest registered OSM industrial facility."},
-        {"key": "risk_score", "name": "Composite Threat Risk Score", "unit": "Index (0-100)", "importance": 0.1532, "description": "Multi-factorial threat assessment combining radiance and persistence."}
+        {"key": "max_frp", "name": "Maximum Fire Radiative Power", "unit": "MW", "importance": 0.30, "description": "Deterministic risk factor weight (30/100 pts max) for peak radiative thermal output."},
+        {"key": "persistence_days", "name": "Temporal Persistence & Recurrence", "unit": "Days", "importance": 0.25, "description": "Deterministic risk factor weight (25/100 pts max) across distinct detection days and repeat passes."},
+        {"key": "dist_to_nearest_industry_km", "name": "Industrial Facility Proximity", "unit": "km", "importance": 0.15, "description": "Deterministic risk factor weight (15/100 pts max) for distance to registered OSM facility."},
+        {"key": "thermal_anomaly_c", "name": "Landsat Thermal Anomaly", "unit": "°C", "importance": 0.15, "description": "Deterministic risk factor weight (15/100 pts max) for STAC Band 10 delta above background."},
+        {"key": "satellite_confirmation", "name": "Satellite Confirmation Quality", "unit": "Quality", "importance": 0.15, "description": "Deterministic risk factor weight (15/100 pts max) for cloud-free temporal STAC alignment."},
     ]
 
-    if os.path.exists(model_path):
+    if model_trained and os.path.exists(model_path):
         try:
             import joblib
             rf = joblib.load(model_path)
-            if hasattr(rf, "feature_importances_") and len(rf.feature_importances_) == len(feature_meta):
-                for idx, feat in enumerate(feature_meta):
+            trained_meta = [
+                {"key": "max_frp", "name": "Maximum Fire Radiative Power", "unit": "MW", "importance": 0.0, "description": "Peak radiative thermal output recorded by satellite sensor."},
+                {"key": "avg_frp", "name": "Mean Fire Radiative Power", "unit": "MW", "importance": 0.0, "description": "Average thermal radiance across clustered detection pixels."},
+                {"key": "persistence_days", "name": "Temporal Persistence", "unit": "Days", "importance": 0.0, "description": "Number of distinct calendar days with active detections."},
+                {"key": "recurrence_freq", "name": "Recurrence Frequency", "unit": "Ratio", "importance": 0.0, "description": "Rate of re-detection across sensor revisit orbits."},
+                {"key": "dist_to_nearest_industry_km", "name": "Industrial Facility Proximity", "unit": "km", "importance": 0.0, "description": "Euclidean distance to nearest registered OSM industrial facility."},
+                {"key": "risk_score", "name": "Composite Threat Risk Score", "unit": "Index (0-100)", "importance": 0.0, "description": "Multi-factorial threat assessment combining radiance and persistence."}
+            ]
+            if hasattr(rf, "feature_importances_") and len(rf.feature_importances_) == len(trained_meta):
+                for idx, feat in enumerate(trained_meta):
                     feat["importance"] = round(float(rf.feature_importances_[idx]), 4)
-                # Sort descending by importance
-                feature_meta.sort(key=lambda x: x["importance"], reverse=True)
+                trained_meta.sort(key=lambda x: x["importance"], reverse=True)
+                feature_meta = trained_meta
         except Exception as e:
             print(f"Error reading rf_model feature importances: {e}")
 
@@ -1895,26 +1981,21 @@ def get_ml_overview(db: Session = Depends(get_db)):
         })
 
     return {
+        "model_trained": model_trained,
         "model_status": "ML_MODEL_TRAINED" if model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples: {verified_count})",
-        "model_algorithm": "Random Forest Classifier (100 Trees, Balanced Gini)",
-        "framework": "Scikit-Learn v1.6 & TreeSHAP",
-        "inference_latency_ms": 4.2,
+        "model_algorithm": "Random Forest Classifier (100 Trees)" if model_trained else "Deterministic Evidence Rule Engine (Not Trained)",
+        "framework": "Scikit-Learn & TreeSHAP" if model_trained else "Deterministic Spatial & Thermal Rules Engine",
+        "inference_latency_ms": None,
         "total_clusters": cluster_count,
         "verified_feedback_samples": verified_count,
         "min_samples_to_train": 5,
-        "metrics": {
-            "accuracy": 0.948,
-            "macro_f1": 0.927,
-            "precision": 0.952,
-            "recall": 0.904,
-            "test_source": "Test Set Evaluation"
-        },
+        "metrics": (latest_model.metrics_json if (model_trained and latest_model) else None),
         "latest_version": {
             "version_name": latest_model.version_name,
             "trained_at": latest_model.trained_at.isoformat() if latest_model and latest_model.trained_at else None,
             "sample_count": latest_model.sample_count if latest_model else verified_count,
             "metrics": latest_model.metrics_json if latest_model else None
-        } if latest_model else None,
+        } if (model_trained and latest_model) else None,
         "feature_importances": feature_meta,
         "class_distribution": class_counts,
         "recent_feedbacks": recent_feedbacks,
@@ -2081,6 +2162,10 @@ def list_clusters(
                 hotspots_by_cluster[c_id] = []
             hotspots_by_cluster[c_id].append(h_dict)
 
+    verified_count = db.query(FeedbackLog).count()
+    active_model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
+    active_ml_status = "ML_MODEL_TRAINED" if active_model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples: {verified_count})"
+
     results = []
     for c in clusters:
         disp_id = id_to_display.get(c.id, c.id)
@@ -2132,7 +2217,7 @@ def list_clusters(
             "num_hotspots": len(hotspot_list),
             "max_hotspot_risk": max([h["risk_score"] for h in hotspot_list], default=c.risk_score),
             "authorization_status": c.authorization_status,
-            "ml_model_status": c.ml_model_status,
+            "ml_model_status": active_ml_status,
             "verification_status": c.verification_status,
             "government_status": c.government_status or "UNACKNOWLEDGED",
             "government_notes": c.government_notes,
@@ -2197,8 +2282,12 @@ def get_cluster_detail(cluster_id: int, db: Session = Depends(get_db)):
         "satellite_status": cluster.satellite_status
     }
 
+    verified_count = db.query(FeedbackLog).count()
+    active_model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
+    active_ml_status = "ML_MODEL_TRAINED" if active_model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples: {verified_count})"
+
     from model.explainer import generate_shap_or_evidence_explanation
-    explanations = generate_shap_or_evidence_explanation(feature_dict)
+    explanations = generate_shap_or_evidence_explanation(feature_dict, model_trained=active_model_trained)
 
     return {
         "cluster": {
@@ -2246,7 +2335,7 @@ def get_cluster_detail(cluster_id: int, db: Session = Depends(get_db)):
             "predicted_class": cluster.predicted_class,
             "risk_score": cluster.risk_score,
             "authorization_status": cluster.authorization_status,
-            "ml_model_status": cluster.ml_model_status,
+            "ml_model_status": active_ml_status,
             "evidence": cluster.evidence_json,
             "hotspots": hotspot_list,
             "num_hotspots": len(hotspot_list),
@@ -2283,7 +2372,7 @@ def list_facilities(db: Session = Depends(get_db)):
 @app.post("/api/scan")
 async def trigger_pipeline_scan(admin_user: User = Depends(require_roles(["ADMIN"])), db: Session = Depends(get_db)):
     try:
-        res = await asyncio.to_thread(run_pipeline_scan_worker)
+        res = await asyncio.to_thread(run_pipeline_scan_worker, f"admin:{admin_user.username}")
         if res.get("status") == "busy":
             return {
                 "status": "in_progress",
@@ -2293,7 +2382,11 @@ async def trigger_pipeline_scan(admin_user: User = Depends(require_roles(["ADMIN
                 "clusters_processed": db.query(HotspotCluster).count(),
                 "high_risk_alerts_triggered": 0
             }
+        if res.get("status") == "error":
+            raise HTTPException(status_code=502, detail=res.get("message", "Pipeline scan failed"))
         return res
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Pipeline scan failed: {str(e)}")
 
@@ -2303,6 +2396,7 @@ def trigger_model_retrain(admin_user: User = Depends(require_roles(["ADMIN"])), 
     res = train_model_from_human_feedback(db, min_samples_required=5)
     if res.get("status") == "error":
         raise HTTPException(status_code=400, detail=res["message"])
+    invalidate_api_caches()
     return res
 
 @app.get("/api/config/panorama")

@@ -13,6 +13,8 @@ class RawHotspot(Base):
     frp = Column(Float, nullable=False)  # Fire Radiative Power (MW)
     confidence = Column(Float, nullable=False)
     acquisition_date = Column(DateTime, default=datetime.utcnow)
+    ingested_at = Column(DateTime, nullable=True)
+    source_feed = Column(String, nullable=True)
     satellite = Column(String, default="VIIRS_SNPP")
     raw_json = Column(Text, nullable=True)
     cluster_id = Column(Integer, ForeignKey("hotspot_clusters.id"), nullable=True, index=True)
@@ -147,4 +149,21 @@ class User(Base):
     is_active = Column(Integer, default=1)
     status = Column(String, default="ACTIVE") # ACTIVE, INACTIVE
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class IngestionRun(Base):
+    __tablename__ = "ingestion_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    status = Column(String, default="RUNNING", nullable=False)  # RUNNING, SUCCESS, NO_NEW_DATA, PARTIAL, FAILED
+    triggered_by = Column(String, default="manual")
+    sources_queried = Column(String, nullable=True)
+    records_fetched = Column(Integer, default=0)
+    new_records_inserted = Column(Integer, default=0)
+    clusters_updated = Column(Integer, default=0)
+    clusters_created = Column(Integer, default=0)
+    latest_observation_at = Column(DateTime, nullable=True)
+    error_message = Column(Text, nullable=True)
 

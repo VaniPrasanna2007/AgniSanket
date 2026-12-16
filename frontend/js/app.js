@@ -295,23 +295,86 @@ const API_BASE = (typeof window.getAgniBackendUrl === "function" && window.getAg
 window.API_BASE = API_BASE;
 
 let isLiveApiConnected = false;
+window._agniFreshness = {
+    apiConnected: false,
+    usingCache: false,
+    cacheSource: null,
+    lastApiRefreshAt: null,
+    latestSatelliteObservation: null,
+    lastSuccessfulIngestion: null,
+    dataFreshness: "UNKNOWN",
+    observationAgeHours: null,
+    backgroundScanEnabled: false,
+    databaseProvider: null
+};
 
-function updateDataSourceBanner(isLive, endpoint = "") {
+function _formatFreshnessTs(isoOrDate) {
+    if (!isoOrDate) return "Unavailable";
+    const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (isNaN(d.getTime())) return String(isoOrDate);
+    return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
+function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
     isLiveApiConnected = Boolean(isLive);
+    const fState = window._agniFreshness;
+    fState.apiConnected = isLiveApiConnected;
+    if (meta.usingCache !== undefined) fState.usingCache = Boolean(meta.usingCache);
+    else if (isLiveApiConnected) fState.usingCache = false;
+    if (meta.cacheSource !== undefined) fState.cacheSource = meta.cacheSource;
+    else if (isLiveApiConnected) fState.cacheSource = null;
+    if (isLiveApiConnected && !fState.usingCache) {
+        fState.lastApiRefreshAt = new Date().toISOString();
+    }
+
     const badge = document.getElementById("data-source-badge");
     const dot = document.getElementById("data-source-dot");
     const label = document.getElementById("data-source-label");
     if (badge && label) {
-        if (isLiveApiConnected) {
+        const obsTs = fState.latestSatelliteObservation;
+        const obsShort = obsTs ? String(obsTs).slice(0, 10) : null;
+        const isFreshLive = isLiveApiConnected && !fState.usingCache && fState.dataFreshness === "LIVE";
+
+        if (isFreshLive) {
             badge.className = "model-badge live-connected";
             if (dot) dot.className = "pulse-dot-green";
-            label.innerText = "Live Satellite API";
-            badge.title = `Live Backend Connected: ${API_BASE || 'local'}`;
+            label.innerText = `Live Satellite Data (${obsShort || 'Active'})`;
+        } else if (isLiveApiConnected && !fState.usingCache) {
+            badge.className = "model-badge cached-mode";
+            if (dot) dot.className = "pulse-dot-amber";
+            if (fState.dataFreshness === "HISTORICAL_STALE" && obsShort) {
+                label.innerText = `Historical API Data (Obs: ${obsShort})`;
+            } else if (fState.dataFreshness === "EMPTY") {
+                label.innerText = "API Connected (0 Detections)";
+            } else {
+                label.innerText = "API Connected (Verifying Freshness)";
+            }
         } else {
             badge.className = "model-badge cached-mode";
             if (dot) dot.className = "pulse-dot-amber";
-            label.innerText = "Cached Data (Live API Unavailable)";
-            badge.title = "Live API unavailable — showing cached data.";
+            label.innerText = fState.cacheSource === "localStorage"
+                ? `Cached Data${obsShort ? ` (Obs: ${obsShort})` : ""}`
+                : "Offline / Fallback Data (API Unavailable)";
+        }
+
+        const ageTxt = fState.observationAgeHours != null ? `${Math.round(fState.observationAgeHours)}h ago` : "Unknown";
+        badge.title = [
+            `Source: ${fState.usingCache ? (fState.cacheSource || 'Cached Fallback') : (API_BASE || 'Local API')}`,
+            `Freshness: ${fState.dataFreshness}`,
+            `Latest Satellite Obs: ${_formatFreshnessTs(obsTs)} (${ageTxt})`,
+            `Last Successful Ingestion: ${fState.lastSuccessfulIngestion ? _formatFreshnessTs(fState.lastSuccessfulIngestion) : 'Not recorded in current DB'}`,
+            `Last API Refresh: ${_formatFreshnessTs(fState.lastApiRefreshAt)}`
+        ].join(" | ");
+    }
+
+    const syncBadge = document.getElementById("auto-sync-badge");
+    if (syncBadge) {
+        if (fState.backgroundScanEnabled) {
+            syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server Auto-Sync: 3m`;
+            syncBadge.title = "Background NASA FIRMS auto-ingestion enabled on server.";
+        } else {
+            syncBadge.innerHTML = `<i class="fa-solid fa-satellite"></i> On-Demand Scan`;
+            syncBadge.title = "Periodic heavy scan is off on free web tier; admins trigger live NASA FIRMS scan via /api/scan.";
         }
     }
 }
@@ -424,12 +487,14 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
             console.warn(`[AgniSanket] Live API request failed for ${apiUrl}:`, err.message);
         }
 
-        updateDataSourceBanner(false);
+        updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: "static-fallback" });
         if (fallbackPath) {
             try {
                 const fbRes = await fetch(fallbackPath);
                 const fbType = fbRes.headers.get("content-type") || "";
                 if (fbRes.ok && (!fbType || fbType.includes("application/json") || fbType.includes("text/plain"))) {
+                    window._agniFreshness.dataFreshness = "CACHED";
+                    updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: "static-fallback" });
                     return await fbRes.json();
                 }
             } catch (fbErr) {
@@ -1740,12 +1805,7 @@ function renderSatelliteViewData() {
     }
 
     if (scenes.length === 0) {
-        scenes.push(
-            { mission: "Sentinel-2B MSI", sceneId: "S2B_MSIL2A_20260908T051649_N0500_R019", band: "B04 / B08 (10m)", cloud: "2.1%", valid: "97.9%", status: "STAC Ingested (Reference)" },
-            { mission: "Landsat 9 TIRS-2", sceneId: "LC09_L2SP_144043_20260907_02_T1", band: "Band 10 (100m)", cloud: "4.5%", valid: "95.5%", status: "STAC Ingested (Reference)" },
-            { mission: "NASA VIIRS S-NPP", sceneId: "VNP14IMGTDL_NRT.2026251.0824", band: "I4 / I5 (375m)", cloud: "0.0%", valid: "100%", status: "FIRMS Streamed (Reference)" },
-            { mission: "NASA VIIRS NOAA-20", sceneId: "VJ114IMGTDL_NRT.2026251.0736", band: "I4 / I5 (375m)", cloud: "0.0%", valid: "100%", status: "FIRMS Streamed (Reference)" }
-        );
+        scenes.length = 0; // Keep empty; table displays genuine empty state instead of hardcoded reference scenes
     }
 
     window._allSatelliteScenes = scenes;
@@ -1922,16 +1982,21 @@ async function renderMLViewData() {
     try {
         const mlData = await fetchWithFallback(`${API_BASE}/api/ml/overview`, "data/ml_overview.json", { headers: getAuthHeaders() });
         if (mlData) {
-            if (mlData.metrics) {
+            if (mlData.metrics && mlData.metrics.accuracy != null) {
                 setTxt("ml-kpi-accuracy", `${(mlData.metrics.accuracy * 100).toFixed(1)}%`);
-                setTxt("ml-kpi-f1", mlData.metrics.macro_f1 != null ? mlData.metrics.macro_f1.toFixed(3) : "0.927");
+                setTxt("ml-kpi-f1", mlData.metrics.macro_f1 != null ? mlData.metrics.macro_f1.toFixed(3) : (mlData.metrics.f1_score != null ? Number(mlData.metrics.f1_score).toFixed(3) : "N/A"));
+            } else {
+                setTxt("ml-kpi-accuracy", "Rules Mode");
+                setTxt("ml-kpi-f1", "N/A");
             }
             if (mlData.verified_feedback_samples != null) {
                 setTxt("ml-verified-labels-stat", mlData.verified_feedback_samples);
                 setTxt("ml-feedback-count-badge", `${mlData.verified_feedback_samples} Verified Labels in DB`);
             }
             if (mlData.inference_latency_ms != null) {
-                setTxt("ml-kpi-latency", `< 12ms`);
+                setTxt("ml-kpi-latency", `${mlData.inference_latency_ms} ms`);
+            } else {
+                setTxt("ml-kpi-latency", "Rules Engine");
             }
             if (mlData.model_status) {
                 setTxt("ml-view-status", mlData.model_status.includes("TRAINED") ? "Trained (Active)" : "Rules Mode");
@@ -1941,10 +2006,14 @@ async function renderMLViewData() {
             }
             if (mlData.latest_version && mlData.latest_version.version_name) {
                 setTxt("ml-model-version-tag", mlData.latest_version.version_name);
+            } else {
+                setTxt("ml-model-version-tag", "untrained-rules-v1");
             }
             if (mlData.latest_version && mlData.latest_version.trained_at) {
                 const d = new Date(mlData.latest_version.trained_at);
                 setTxt("ml-info-trained-at", isNaN(d.getTime()) ? "Active Session" : d.toLocaleString());
+            } else {
+                setTxt("ml-info-trained-at", "Not Trained (Needs >= 5 Labels)");
             }
 
             // Render Feature Importance Bars
@@ -2458,7 +2527,7 @@ function setupMLLearnMoreModal() {
     }
 }
 
-function renderReportsViewData() {
+function _legacyPopulateReportsDossier() {
     const rawCount = document.getElementById("stat-raw-hotspots") ? document.getElementById("stat-raw-hotspots").innerText : "0";
     const clusterCount = document.getElementById("stat-clusters") ? document.getElementById("stat-clusters").innerText : "0";
     const highRiskCount = document.getElementById("stat-high-risk") ? document.getElementById("stat-high-risk").innerText : "0";
@@ -2520,8 +2589,8 @@ function renderIncidentDossierDetails(c) {
     const dNum = c.display_id || c.cluster_number || c.id;
     const lat = (c.latitude || c.lat || c.centroid_lat || 22.0).toFixed(4);
     const lon = (c.longitude || c.lon || c.centroid_lon || 79.8).toFixed(4);
-    const frp = c.max_frp ? `${Number(c.max_frp).toFixed(1)} MW` : "38.5 MW";
-    const temp = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : (c.max_brightness_temp ? `${Math.round(c.max_brightness_temp - 273.15)}°C` : "64.2°C");
+    const frp = c.max_frp != null ? `${Number(c.max_frp).toFixed(1)} MW` : "0.0 MW";
+    const temp = c.hotspot_max_temp_c != null ? `${c.hotspot_max_temp_c}°C` : (c.max_brightness_temp ? `${Math.round(c.max_brightness_temp - 273.15)}°C` : "Unavailable");
     const classification = c.classification || c.predicted_class || "Thermal Anomaly";
     const facility = c.nearest_osm_facility || c.nearest_industry_name || "None in radius";
     const dist = (c.distance_to_osm_km !== undefined && c.distance_to_osm_km !== null) || (c.dist_to_nearest_industry_km !== undefined && c.dist_to_nearest_industry_km !== null)
@@ -2959,11 +3028,14 @@ function renderAlertsViewData() {
     const elAlarmPersist = document.getElementById("alarm-badge-persist");
     if (elAlarmPersist) elAlarmPersist.innerText = `${persistCount} Triggered`;
 
-    // Update Geospatial Service Health Last Sync timestamp
+    // Update Geospatial Service Health & Data Freshness timestamp honestly
     const elSyncTime = document.getElementById("service-last-sync-time");
     if (elSyncTime) {
-        const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        elSyncTime.innerHTML = `<i class="fa-solid fa-rotate text-blue"></i> Real-time sync: Active (${nowStr})`;
+        const fState = window._agniFreshness || {};
+        const obsTxt = fState.latestSatelliteObservation ? _formatFreshnessTs(fState.latestSatelliteObservation) : "Unknown";
+        const refTxt = fState.lastApiRefreshAt ? _formatFreshnessTs(fState.lastApiRefreshAt) : "Cached";
+        const statusLabel = fState.dataFreshness === "LIVE" ? "Live Satellite Feed" : (fState.dataFreshness === "HISTORICAL_STALE" ? "Historical Dataset (API Connected)" : "Cached Mode");
+        elSyncTime.innerHTML = `<i class="fa-solid fa-clock-rotate-left text-blue"></i> ${statusLabel} · Latest Sat Obs: ${obsTxt} · API Refresh: ${refTxt}`;
     }
 
     // Filter Priority Feed List
@@ -3173,6 +3245,16 @@ function applyDashboardStatsData(data) {
     setVal("stat-osm-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : 0);
     setVal("stat-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : 0);
 
+    if (window._agniFreshness) {
+        if (data.latest_satellite_observation !== undefined) window._agniFreshness.latestSatelliteObservation = data.latest_satellite_observation;
+        if (data.last_successful_ingestion !== undefined) window._agniFreshness.lastSuccessfulIngestion = data.last_successful_ingestion;
+        if (data.observation_age_hours !== undefined) window._agniFreshness.observationAgeHours = data.observation_age_hours;
+        if (data.data_freshness !== undefined) window._agniFreshness.dataFreshness = data.data_freshness;
+        if (data.background_scan_enabled !== undefined) window._agniFreshness.backgroundScanEnabled = Boolean(data.background_scan_enabled);
+        if (data.database_provider !== undefined) window._agniFreshness.databaseProvider = data.database_provider;
+        updateDataSourceBanner(isLiveApiConnected);
+    }
+
     const badge = document.getElementById("ml-model-badge");
     if (badge) {
         if (data.ml_model_status && data.ml_model_status.includes("TRAINED")) {
@@ -3191,6 +3273,9 @@ async function loadDashboardStats(silent = false) {
     if (!_statsHasLiveLoaded) {
         const cached = getCachedApiData("agnisanket_cache_stats");
         if (cached && cached.data) {
+            window._agniFreshness.usingCache = true;
+            window._agniFreshness.cacheSource = "localStorage";
+            window._agniFreshness.dataFreshness = "CACHED";
             applyDashboardStatsData(cached.data);
         }
     }
@@ -3660,6 +3745,9 @@ async function loadHotspotClusters(silent = false) {
 
             renderHotspotsUI(getFilteredAnalystClusters(), silent);
             hasRenderedFromCache = true;
+            if (!isLiveApiConnected) {
+                updateDataSourceBanner(false, "", { usingCache: true, cacheSource: "localStorage" });
+            }
         }
     }
 
@@ -3681,6 +3769,25 @@ async function loadHotspotClusters(silent = false) {
         allClusters = clustersData;
         allClusters.forEach(c => normalizeClusterObject(c));
         window.allClusters = allClusters;
+
+        // Derive latest satellite observation from loaded clusters if stats endpoint hasn't provided it yet
+        if (!window._agniFreshness.latestSatelliteObservation && allClusters.length > 0) {
+            let maxDt = null;
+            allClusters.forEach(c => {
+                if (c.last_detected && (!maxDt || c.last_detected > maxDt)) maxDt = c.last_detected;
+            });
+            if (maxDt) {
+                window._agniFreshness.latestSatelliteObservation = maxDt;
+                const ageH = Math.max(0, (Date.now() - new Date(maxDt).getTime()) / 3600000);
+                if (Number.isFinite(ageH)) {
+                    window._agniFreshness.observationAgeHours = Math.round(ageH * 100) / 100;
+                    if (isLiveApiConnected && window._agniFreshness.dataFreshness === "UNKNOWN") {
+                        window._agniFreshness.dataFreshness = ageH <= 24 ? "LIVE" : "HISTORICAL_STALE";
+                    }
+                }
+                updateDataSourceBanner(isLiveApiConnected);
+            }
+        }
 
         const totalNestedHotspots = allClusters.reduce((acc, c) => acc + (c.hotspots ? c.hotspots.length : 0), 0);
         console.log(`[AgniSanket SWR] Live Clusters Received: ${allClusters.length} | Nested Hotspots: ${totalNestedHotspots}`);
@@ -5370,9 +5477,7 @@ async function triggerAutoScan() {
     } catch (err) {
         console.error("[LIVE AUTO-SYNC ERROR]", err);
     } finally {
-        if (syncBadge) {
-            syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> Live Auto-Sync: 3m`;
-        }
+        updateDataSourceBanner(isLiveApiConnected);
     }
 }
 
@@ -7439,7 +7544,7 @@ function renderAdminIncidentsTable() {
     let resolvedCount = 0;
 
     adminIncidentsCache.forEach(c => {
-        if (c.risk_score > 70.0 || c.priority === "CRITICAL") criticalCount++;
+        if (Number(c.risk_score) > 70.0) criticalCount++;
         if (c.government_status === "DISPATCHED") dispatchedCount++;
         if (c.government_status === "RESOLVED") resolvedCount++;
     });
@@ -10387,17 +10492,17 @@ function renderGovIncidentInvestigation(clusterId) {
     const cLat = inc.centroid_lat != null ? Number(inc.centroid_lat) : (inc.latitude != null ? Number(inc.latitude) : 22.0);
     const cLon = inc.centroid_lon != null ? Number(inc.centroid_lon) : (inc.longitude != null ? Number(inc.longitude) : 79.8);
     setTxt("gov-inv-coords", `${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E`);
-    setTxt("gov-inv-time", inc.nasa_firms_time || (inc.acknowledged_at ? inc.acknowledged_at.substring(0, 16).replace('T', ' ') : 'Active NASA VIIRS Scan'));
+    setTxt("gov-inv-time", inc.nasa_firms_time || (inc.last_detected ? inc.last_detected.substring(0, 16).replace('T', ' ') + ' UTC' : (inc.acknowledged_at ? inc.acknowledged_at.substring(0, 16).replace('T', ' ') : 'Unavailable')));
     setTxt("gov-inv-frp", `${inc.max_frp != null ? inc.max_frp : 0} MW`);
     setTxt("gov-inv-persistence", `${inc.cluster_persistence_days || inc.persistence_days || 1} Day(s) Continuous`);
-    setTxt("gov-inv-temp-delta", inc.temp_delta_c ? `+${Number(inc.temp_delta_c).toFixed(1)}°C Above Background` : "+42.5°C Multi-spectral Anomaly");
+    setTxt("gov-inv-temp-delta", inc.temp_delta_c != null ? `+${Number(inc.temp_delta_c).toFixed(1)}°C Above Background` : "Unavailable");
 
-    setTxt("gov-inv-sat-name", inc.satellite_status || inc.satellite_name || "Sentinel-2 MSI / Landsat-9 TIRS");
-    setTxt("gov-inv-scene-id", inc.stac_scene_id || "S2B_MSIL2A_20241018T050729_R019");
-    setTxt("gov-inv-cloud", inc.cloud_cover_percentage !== undefined ? `${inc.cloud_cover_percentage}% Clear Pixel Confidence` : "4.2% Optimal");
-    setTxt("gov-inv-sat-strength", inc.satellite_evidence_strength || "High Calibrated Confidence");
-    setTxt("gov-inv-nearest-ind", `${inc.nearest_industry_name} (${inc.predicted_class || 'Industrial Plant'})`);
-    setTxt("gov-inv-ind-dist", inc.distance_to_industry_km ? `${inc.distance_to_industry_km.toFixed(2)} km Radius` : "0.35 km Direct Proximity");
+    setTxt("gov-inv-sat-name", inc.satellite_status || inc.satellite_name || "Unavailable");
+    setTxt("gov-inv-scene-id", inc.stac_scene_id || "Unavailable");
+    setTxt("gov-inv-cloud", inc.cloud_cover_percentage !== undefined && inc.cloud_cover_percentage !== null ? `${inc.cloud_cover_percentage}% Clear Pixel` : "Unavailable");
+    setTxt("gov-inv-sat-strength", inc.satellite_evidence_strength || "INSUFFICIENT SATELLITE DATA");
+    setTxt("gov-inv-nearest-ind", `${inc.nearest_industry_name || 'Unzoned'} (${inc.predicted_class || 'Thermal Anomaly'})`);
+    setTxt("gov-inv-ind-dist", inc.distance_to_industry_km != null ? `${Number(inc.distance_to_industry_km).toFixed(2)} km Radius` : "No Registered Facility Nearby");
     setTxt("gov-inv-predicted-class", inc.predicted_class || "Industrial / Thermal Source");
     setTxt("gov-inv-buffer-status", (inc.distance_to_industry_km && inc.distance_to_industry_km <= 5.0) ? "Within 5km Critical Perimeter" : "Outside 5km Perimeter");
     setTxt("gov-inv-attribution-conf", (inc.risk_score > 70) ? "High Spatial Co-location & High Risk" : "Standard Spatial Co-location");
@@ -12530,10 +12635,10 @@ function renderReportsViewData() {
         }).length;
 
         const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.innerText = val; };
-        const rawCount = document.getElementById("stat-raw-hotspots") ? document.getElementById("stat-raw-hotspots").innerText : "8,983";
+        const rawCount = document.getElementById("stat-raw-hotspots") ? document.getElementById("stat-raw-hotspots").innerText : "0";
         const clusterCount = allClusters.length;
         const highRiskCount = allClusters.filter(isClusterHighRisk).length;
-        const facCount = document.getElementById("stat-facilities") ? document.getElementById("stat-facilities").innerText : "557";
+        const facCount = document.getElementById("stat-facilities") ? document.getElementById("stat-facilities").innerText : "0";
         setTxt("report-stat-raw", rawCount);
         setTxt("report-stat-clusters", clusterCount.toLocaleString());
         setTxt("report-stat-high", highRiskCount.toLocaleString());
@@ -12702,8 +12807,8 @@ function renderReportsViewData() {
         let sLandsat = 0, sSentinel = 0, sViirs = 0, sModis = 0;
         list.forEach(c => {
             const mv = c.multi_satellite_verification || {};
-            if (mv.landsat_scene_id && mv.landsat_scene_id !== "--") sLandsat++;
-            if (mv.sentinel2_scene_id && mv.sentinel2_scene_id !== "--") sSentinel++;
+            if (mv.landsat_scene_id && mv.landsat_scene_id !== "--" && mv.landsat_scene_id !== "UNAVAILABLE") sLandsat++;
+            if (mv.sentinel2_scene_id && mv.sentinel2_scene_id !== "--" && mv.sentinel2_scene_id !== "UNAVAILABLE") sSentinel++;
             sViirs++;
             if ((c.hotspots_count || c.num_hotspots || 1) > 1) sModis++;
         });
@@ -12752,34 +12857,60 @@ function renderReportsViewData() {
             `;
         }
 
-        // 5. Dynamic Detection Timeline
+        // 5. Dynamic Detection Timeline (Grouped by genuine observation dates, never fabricated current dates)
+        const byDate = {};
+        list.forEach(c => {
+            const rawDt = c.last_detected || c.first_detected;
+            const dayKey = rawDt ? String(rawDt).slice(0, 10) : "Undated";
+            if (!byDate[dayKey]) {
+                byDate[dayKey] = { key: dayKey, count: 0, maxFrp: 0, highRisk: 0 };
+            }
+            byDate[dayKey].count += 1;
+            const frp = Number(c.max_frp || c.frp || 0);
+            if (frp > byDate[dayKey].maxFrp) byDate[dayKey].maxFrp = frp;
+            if (isClusterHighRisk(c)) byDate[dayKey].highRisk += 1;
+        });
+        const sortedDays = Object.values(byDate)
+            .filter(d => d.key !== "Undated")
+            .sort((a, b) => a.key.localeCompare(b.key))
+            .slice(-7);
+
         const timelineEl = document.getElementById("reports-dynamic-timeline");
         if (timelineEl) {
-            const days = [];
-            const now = new Date();
-            for (let i = 6; i >= 0; i--) {
-                const d = new Date(now.getTime() - i * 86400000);
-                const dateLabel = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-                const chunkStart = Math.floor((6 - i) * (list.length / 7));
-                const chunkEnd = Math.floor((7 - i) * (list.length / 7));
-                const sub = list.slice(chunkStart, chunkEnd);
-                const count = sub.length;
-                let maxFrp = 0;
-                sub.forEach(c => { if ((c.max_frp || c.frp || 0) > maxFrp) maxFrp = c.max_frp || c.frp; });
-                days.push({
-                    date: dateLabel,
-                    count: count,
-                    maxFrp: Number(maxFrp).toFixed(1)
-                });
+            if (sortedDays.length === 0) {
+                timelineEl.innerHTML = `<div style="padding: 12px; color: #94a3b8; font-size: 12px;">No dated satellite observations available in the active filter.</div>`;
+            } else {
+                timelineEl.innerHTML = sortedDays.map(d => {
+                    const parsed = new Date(d.key + "T00:00:00Z");
+                    const dateLabel = isNaN(parsed.getTime()) ? d.key : parsed.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: '2-digit', timeZone: 'UTC' });
+                    return `
+                        <div class="timeline-day-card">
+                            <span class="timeline-day-date"><i class="fa-regular fa-calendar"></i> ${escapeHtml(dateLabel)}</span>
+                            <span class="timeline-day-count">${d.count}</span>
+                            <span class="timeline-day-sub">Peak FRP: <strong class="text-red">${d.maxFrp.toFixed(1)} MW</strong></span>
+                        </div>
+                    `;
+                }).join("");
             }
+        }
 
-            timelineEl.innerHTML = days.map(d => `
-                <div class="timeline-day-card">
-                    <span class="timeline-day-date"><i class="fa-regular fa-calendar"></i> ${d.date}</span>
-                    <span class="timeline-day-count">${d.count}</span>
-                    <span class="timeline-day-sub">Peak FRP: <strong class="text-red">${d.maxFrp} MW</strong></span>
-                </div>
-            `).join("");
+        // Update Shift / Audit Summary table from real observation dates
+        const shiftTbody = document.getElementById("reports-shift-summary-tbody");
+        if (shiftTbody) {
+            const recentDates = sortedDays.slice().reverse().slice(0, 5);
+            if (recentDates.length === 0) {
+                shiftTbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #94a3b8; padding: 14px;">No dated observations found for current filter.</td></tr>`;
+            } else {
+                shiftTbody.innerHTML = recentDates.map((d, idx) => `
+                    <tr>
+                        <td>${escapeHtml(d.key)} (UTC)</td>
+                        <td>India BBOX AOI</td>
+                        <td>${d.count} Clusters (${d.highRisk} High Risk)</td>
+                        <td>System Telemetry</td>
+                        <td><span class="service-badge online" style="${idx === 0 ? '' : 'background: rgba(148, 163, 184, 0.2); color: #94a3b8;'}">${idx === 0 ? 'LATEST OBS' : 'HISTORICAL'}</span></td>
+                    </tr>
+                `).join("");
+            }
         }
 
         // 6. Dossier Selector & Preview

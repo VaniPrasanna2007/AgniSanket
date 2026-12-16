@@ -12,8 +12,8 @@ logger = logging.getLogger("db.database")
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-# Check both DATABASE_URL (Render default) and DB_URL
-raw_db_url = os.getenv("DATABASE_URL") or os.getenv("DB_URL")
+# Check DATABASE_URL (Render default), DB_URL, and NEON_DATABASE_URL
+raw_db_url = os.getenv("DATABASE_URL") or os.getenv("DB_URL") or os.getenv("NEON_DATABASE_URL")
 
 def sanitize_db_url(url: str) -> str:
     """Returns a sanitized DB URL masking any credentials."""
@@ -78,41 +78,47 @@ def get_db():
     finally:
         db.close()
 
+def get_database_info() -> dict:
+    """Returns non-secret database connection metadata."""
+    url_str = str(engine.url)
+    is_pg = "postgresql" in url_str
+    is_neon = "neon.tech" in url_str
+    return {
+        "database_type": "PostgreSQL" if is_pg else "SQLite",
+        "database_provider": "Neon PostgreSQL" if is_neon else ("PostgreSQL" if is_pg else "SQLite (ephemeral local)"),
+        "is_persistent": is_pg,
+        "sanitized_endpoint": sanitize_db_url(DB_URL),
+    }
+
+
+def _ensure_columns(table_name: str, columns: list):
+    from sqlalchemy import inspect, text
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return
+    existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+    for col_name, col_type in columns:
+        if col_name not in existing_cols:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"))
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
-    with engine.begin() as conn:
-        cols_to_add = [
-            ("government_status", "VARCHAR DEFAULT 'UNACKNOWLEDGED'"),
-            ("government_notes", "TEXT"),
-            ("acknowledged_by", "VARCHAR"),
-            ("acknowledged_at", "TIMESTAMP")
-        ]
-        for col_name, col_type in cols_to_add:
-            try:
-                from sqlalchemy import text
-                conn.execute(text(f"ALTER TABLE hotspot_clusters ADD COLUMN {col_name} {col_type}"))
-            except Exception:
-                pass
-
-        raw_cols_to_add = [
-            ("cluster_id", "INTEGER"),
-            ("risk_score", "FLOAT DEFAULT 0.0"),
-            ("risk_level", "VARCHAR DEFAULT 'LOW'")
-        ]
-        for col_name, col_type in raw_cols_to_add:
-            try:
-                from sqlalchemy import text
-                conn.execute(text(f"ALTER TABLE raw_hotspots ADD COLUMN {col_name} {col_type}"))
-            except Exception:
-                pass
-
-        user_cols_to_add = [
-            ("is_active", "INTEGER DEFAULT 1"),
-            ("status", "VARCHAR DEFAULT 'ACTIVE'")
-        ]
-        for col_name, col_type in user_cols_to_add:
-            try:
-                from sqlalchemy import text
-                conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
-            except Exception:
-                pass
+    _ensure_columns("hotspot_clusters", [
+        ("government_status", "VARCHAR DEFAULT 'UNACKNOWLEDGED'"),
+        ("government_notes", "TEXT"),
+        ("acknowledged_by", "VARCHAR"),
+        ("acknowledged_at", "TIMESTAMP"),
+    ])
+    _ensure_columns("raw_hotspots", [
+        ("cluster_id", "INTEGER"),
+        ("risk_score", "FLOAT DEFAULT 0.0"),
+        ("risk_level", "VARCHAR DEFAULT 'LOW'"),
+        ("ingested_at", "TIMESTAMP"),
+        ("source_feed", "VARCHAR"),
+    ])
+    _ensure_columns("users", [
+        ("is_active", "INTEGER DEFAULT 1"),
+        ("status", "VARCHAR DEFAULT 'ACTIVE'"),
+    ])

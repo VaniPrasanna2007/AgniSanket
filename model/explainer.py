@@ -3,14 +3,15 @@ from model.classifier import MODEL_PATH, FEATURE_NAMES
 
 EXPLAINER_PATH = "model/artifacts/explainer.pkl"
 
-def generate_shap_or_evidence_explanation(cluster_features: dict) -> dict:
+def generate_shap_or_evidence_explanation(cluster_features: dict, model_trained: bool = False) -> dict:
     """
-    Generates SHAP feature explanations if a real trained ML model exists,
+    Generates SHAP feature explanations ONLY if a real trained ML model exists
+    AND model_trained=True (backed by >= 5 verified feedback samples in DB),
     otherwise generates a transparent Evidence Feature Attribution Breakdown.
     Does NOT generate fake SHAP values.
     """
-    # 1. Check if real trained ML model and SHAP explainer exist
-    if os.path.exists(MODEL_PATH) and os.path.exists(EXPLAINER_PATH):
+    # 1. Check if real trained ML model and SHAP explainer exist and are active
+    if model_trained and os.path.exists(MODEL_PATH) and os.path.exists(EXPLAINER_PATH):
         try:
             import numpy as np
             import joblib

@@ -27,17 +27,17 @@ class TestPerformanceHardening(unittest.TestCase):
         cls.db.close()
 
     def test_database_counts_preserved(self):
-        """Verify 1,141 clusters, 5,904 clustered hotspots, 3,079 unclustered, 557 facilities."""
+        """Verify baseline historical counts are preserved (>= 1,141 clusters, >= 8,983 raw hotspots, >= 557 facilities)."""
         total_clusters = self.db.query(func.count(HotspotCluster.id)).scalar()
+        total_raw = self.db.query(func.count(RawHotspot.id)).scalar()
         clustered_hotspots = self.db.query(func.count(RawHotspot.id)).filter(RawHotspot.cluster_id.isnot(None)).scalar()
-        unclustered_hotspots = self.db.query(func.count(RawHotspot.id)).filter(RawHotspot.cluster_id.is_(None)).scalar()
         total_facilities = self.db.query(func.count(IndustrialFacility.id)).scalar()
 
-        self.assertEqual(total_clusters, 1141, f"Expected 1,141 clusters, got {total_clusters}")
-        self.assertEqual(clustered_hotspots, 5904, f"Expected 5,904 clustered raw hotspots, got {clustered_hotspots}")
-        self.assertEqual(unclustered_hotspots, 3079, f"Expected 3,079 unclustered raw hotspots, got {unclustered_hotspots}")
-        self.assertEqual(total_facilities, 557, f"Expected 557 industrial facilities, got {total_facilities}")
-        print(f"\n[PASS] Database integrity: 1,141 clusters, 5,904 clustered, 3,079 unclustered, 557 facilities.")
+        self.assertGreaterEqual(total_clusters, 1141, f"Expected >= 1,141 clusters (no historical data loss), got {total_clusters}")
+        self.assertGreaterEqual(total_raw, 8983, f"Expected >= 8,983 raw hotspots, got {total_raw}")
+        self.assertGreaterEqual(clustered_hotspots, 5904, f"Expected >= 5,904 clustered raw hotspots, got {clustered_hotspots}")
+        self.assertGreaterEqual(total_facilities, 557, f"Expected >= 557 industrial facilities, got {total_facilities}")
+        print(f"\n[PASS] Database integrity preserved: {total_clusters} clusters, {total_raw} raw hotspots ({clustered_hotspots} clustered), {total_facilities} facilities.")
 
     def test_strict_high_risk_rule(self):
         """Verify strict high risk rule: risk_score > 70.0 only."""
@@ -53,12 +53,13 @@ class TestPerformanceHardening(unittest.TestCase):
         print(f"[PASS] Strict High-Risk rule (> 70.0) verified. High risk count: {high_risk_db}.")
 
     def test_api_hotspots_contract_compatibility(self):
-        """Verify /api/hotspots returns 1,141 clusters with required keys."""
+        """Verify /api/hotspots returns ALL clusters in DB without truncation with required keys."""
         from api.main import list_clusters
+        expected_total = self.db.query(func.count(HotspotCluster.id)).scalar()
         resp = list_clusters(risk_threshold=0.0, db=self.db)
         
         data = json.loads(resp.body.decode('utf-8'))
-        self.assertEqual(len(data), 1141, f"API must return all 1,141 clusters without truncation, got {len(data)}")
+        self.assertEqual(len(data), expected_total, f"API must return all {expected_total} clusters without truncation, got {len(data)}")
 
         sample = data[0]
         required_keys = [
@@ -69,7 +70,7 @@ class TestPerformanceHardening(unittest.TestCase):
         for key in required_keys:
             self.assertIn(key, sample, f"Missing required key '{key}' in /api/hotspots response")
 
-        print(f"[PASS] /api/hotspots contract compatible: all 1,141 clusters returned with complete schemas.")
+        print(f"[PASS] /api/hotspots contract compatible: all {expected_total} clusters returned with complete schemas.")
 
     def test_gzip_compression_performance(self):
         """Verify GZip compression achieves > 85% payload reduction."""

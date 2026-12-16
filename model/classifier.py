@@ -15,7 +15,7 @@ FEATURE_NAMES = [
     "risk_score"
 ]
 
-def classify_cluster_evidence(db: Session, cluster_features: dict) -> dict:
+def classify_cluster_evidence(db: Session, cluster_features: dict, verified_count: int = None) -> dict:
     """
     Classifies thermal hotspot cluster using either:
     1. Real Trained ML Model (if verified human feedback samples >= 5 and model artifact exists)
@@ -24,7 +24,8 @@ def classify_cluster_evidence(db: Session, cluster_features: dict) -> dict:
     Does NOT use synthetic training data or fake probabilities.
     Classification outputs do NOT overclaim fire status based simply on satellite availability.
     """
-    verified_count = db.query(FeedbackLog).count()
+    if verified_count is None:
+        verified_count = db.query(FeedbackLog).count()
 
     # Check if a real trained ML model artifact exists
     if os.path.exists(MODEL_PATH) and verified_count >= 5:

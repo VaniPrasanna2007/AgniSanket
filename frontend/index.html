@@ -295,12 +295,12 @@
                 <div class="header-system-status-badge" id="header-system-status-badge" style="display: none;">
                     <span class="pulse-dot-green"></span> 100% Operational
                 </div>
-                <div class="model-badge" id="data-source-badge" title="Live API unavailable — showing cached data." onclick="openBackendConfigModal()" style="cursor: pointer;">
+                <div class="model-badge" id="data-source-badge" title="Connecting to telemetry backend..." onclick="openBackendConfigModal()" style="cursor: pointer;">
                     <span id="data-source-dot" class="pulse-dot-amber"></span>
-                    <span id="data-source-label">Cached Data (Live API Unavailable)</span>
+                    <span id="data-source-label">Checking Data Freshness...</span>
                 </div>
-                <div class="model-badge" id="auto-sync-badge">
-                    <i class="fa-solid fa-arrows-rotate fa-spin"></i> Live Auto-Sync: 3m
+                <div class="model-badge" id="auto-sync-badge" title="Satellite ingestion & refresh cadence">
+                    <i class="fa-solid fa-satellite"></i> On-Demand / 3m Poll
                 </div>
                 <div class="model-badge" id="ml-model-badge" style="display: none;"><i class="fa-solid fa-brain"></i> Checking ML Status...</div>
                 <div class="header-actions-divider"></div>
@@ -2307,27 +2307,9 @@
                                             <th>Status</th>
                                         </tr>
                                     </thead>
-                                    <tbody>
+                                    <tbody id="reports-shift-summary-tbody">
                                         <tr>
-                                            <td>08 Sep 2026 (Live)</td>
-                                            <td>Pan-India</td>
-                                            <td>608 Clusters</td>
-                                            <td>Analyst 01</td>
-                                            <td><span class="service-badge online">ACTIVE</span></td>
-                                        </tr>
-                                        <tr>
-                                            <td>07 Sep 2026</td>
-                                            <td>Central &amp; Eastern</td>
-                                            <td>584 Clusters</td>
-                                            <td>Analyst 02</td>
-                                            <td><span class="service-badge online" style="background: rgba(148, 163, 184, 0.2); color: #94a3b8;">ARCHIVED</span></td>
-                                        </tr>
-                                        <tr>
-                                            <td>06 Sep 2026</td>
-                                            <td>North Zone</td>
-                                            <td>512 Clusters</td>
-                                            <td>Analyst 01</td>
-                                            <td><span class="service-badge online" style="background: rgba(148, 163, 184, 0.2); color: #94a3b8;">ARCHIVED</span></td>
+                                            <td colspan="5" style="text-align: center; color: #94a3b8; padding: 14px;">Awaiting cluster observation dates...</td>
                                         </tr>
                                     </tbody>
                                 </table>
