@@ -32,6 +32,20 @@ if raw_db_url and raw_db_url.strip():
     # Normalize postgres:// to postgresql:// for SQLAlchemy compatibility
     if configured_url.startswith("postgres://"):
         configured_url = configured_url.replace("postgres://", "postgresql://", 1)
+
+    # Ensure compatible SQLAlchemy PostgreSQL driver:
+    # - postgresql+psycopg:// uses psycopg (v3)
+    # - postgresql:// falls back to postgresql+psycopg:// if psycopg2 is unavailable (e.g. Python 3.13/3.14 builds)
+    if configured_url.startswith("postgresql://"):
+        try:
+            import psycopg2  # noqa: F401
+        except ImportError:
+            configured_url = configured_url.replace("postgresql://", "postgresql+psycopg://", 1)
+    elif configured_url.startswith("postgresql+psycopg2://"):
+        try:
+            import psycopg2  # noqa: F401
+        except ImportError:
+            configured_url = configured_url.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
     
     DB_URL = configured_url
     dialect = DB_URL.split("://")[0] if "://" in DB_URL else "unknown"
