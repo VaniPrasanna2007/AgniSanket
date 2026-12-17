@@ -442,7 +442,7 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
         if (isFreshLive) {
             badge.className = "model-badge live-connected";
             if (dot) dot.className = "pulse-dot-green";
-            label.innerText = `Live Satellite Data (${obsShort || 'Active'})`;
+            label.innerText = "Live Satellite Data";
         } else if (isLiveApiConnected && !fState.usingCache) {
             badge.className = "model-badge cached-mode";
             if (dot) dot.className = "pulse-dot-amber";
