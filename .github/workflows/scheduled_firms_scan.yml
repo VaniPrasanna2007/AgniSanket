@@ -9,7 +9,7 @@ on:
       days:
         description: "NASA FIRMS lookback window in days (1-5)"
         required: false
-        default: "1"
+        default: "2"
 
 concurrency:
   group: agnisanket-firms-scan
@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 10
     env:
       BACKEND_URL: "https://agnisanket-1.onrender.com"
-      SCAN_DAYS: ${{ github.event.inputs.days || '1' }}
+      SCAN_DAYS: ${{ github.event.inputs.days || '2' }}
 
     steps:
       - name: Validate required GitHub Actions secrets
