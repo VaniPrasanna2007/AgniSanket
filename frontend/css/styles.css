@@ -5446,6 +5446,41 @@ button.demo-access-card,
 }
 
 @media (max-width: 768px) {
+    html, body, .app-container {
+        max-width: 100%;
+        overflow-x: hidden;
+    }
+    .app-header {
+        height: auto;
+        min-height: 54px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+        white-space: normal;
+        gap: 8px;
+    }
+    .header-brand-left {
+        flex-wrap: wrap;
+        max-width: 100%;
+        gap: 8px;
+    }
+    .header-actions {
+        flex-wrap: wrap;
+        width: 100%;
+        max-width: 100%;
+        justify-content: flex-start;
+        gap: 6px;
+    }
+    .auth-header-widget {
+        flex-wrap: wrap;
+        max-width: 100%;
+    }
+    .model-badge, .header-system-status-badge {
+        max-width: 100%;
+        white-space: normal;
+    }
+    .header-actions-divider {
+        display: none;
+    }
     .analyst-main-viewport {
         padding: 8px;
     }
