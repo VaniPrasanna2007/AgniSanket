@@ -266,8 +266,16 @@ window.normalizeClusterObject = normalizeClusterObject;
 window.clusterMap = clusterMap;
 window.displayClusterMap = displayClusterMap;
 
+// Enforce session-scoped authentication: purge legacy persistent auth tokens across browser restarts
+try {
+    localStorage.removeItem("auth_token");
+    localStorage.removeItem("token");
+    localStorage.removeItem("current_user");
+    localStorage.removeItem("agnisanket_current_page");
+} catch (_) {}
+
 let currentUser = null;
-let authToken = localStorage.getItem("auth_token") || null;
+let authToken = sessionStorage.getItem("auth_token") || null;
 let isCheckingAuth = false;
 let pendingPostAuthHash = null;
 let currentAlertFilter = "all";
@@ -305,8 +313,104 @@ window._agniFreshness = {
     dataFreshness: "UNKNOWN",
     observationAgeHours: null,
     backgroundScanEnabled: false,
-    databaseProvider: null
+    databaseProvider: null,
+    isPersistentDb: null,
+    firmsKeyConfigured: null,
+    mlModelStatus: null,
+    statsLoaded: false,
+    statsFailed: false
 };
+
+function updateSystemHealthBadges() {
+    const f = window._agniFreshness || {};
+    const sysBadge = document.getElementById("header-system-status-badge");
+    const sysDot = document.getElementById("header-sys-dot");
+    const sysLabel = document.getElementById("header-sys-label");
+    const dashBadge = document.getElementById("dash-system-health-badge");
+    const alertsBadge = document.getElementById("alerts-system-health-badge");
+    const satPill = document.getElementById("sat-pipeline-status-pill");
+
+    let text = "Checking...";
+    let dotCls = "pulse-dot-amber";
+    let badgeBg = "rgba(245, 158, 11, 0.14)";
+    let badgeColor = "#fbbf24";
+
+    if (f.apiConnected && !f.usingCache) {
+        if (f.isPersistentDb === false) {
+            text = "Degraded (Ephemeral DB)";
+        } else if (f.dataFreshness === "LIVE") {
+            text = "Operational";
+            dotCls = "pulse-dot-green";
+            badgeBg = "rgba(16, 185, 129, 0.14)";
+            badgeColor = "#34d399";
+        } else if (f.dataFreshness === "HISTORICAL_STALE") {
+            text = "Historical Data";
+        } else if (f.statsFailed) {
+            text = "Degraded (Stats Unavailable)";
+        } else {
+            text = "Operational";
+            dotCls = "pulse-dot-green";
+            badgeBg = "rgba(16, 185, 129, 0.14)";
+            badgeColor = "#34d399";
+        }
+    } else if (f.usingCache) {
+        text = "Cached Data";
+    } else if (f.statsFailed) {
+        text = "Offline";
+        dotCls = "pulse-dot-red";
+        badgeBg = "rgba(239, 68, 68, 0.14)";
+        badgeColor = "#f87171";
+    }
+
+    if (sysDot) sysDot.className = dotCls;
+    if (sysLabel) sysLabel.innerText = text;
+    if (sysBadge) {
+        sysBadge.style.color = badgeColor;
+    }
+    [dashBadge, alertsBadge].forEach(el => {
+        if (!el) return;
+        const iconCls = dotCls === "pulse-dot-green" ? "fa-circle-check" : (dotCls === "pulse-dot-red" ? "fa-circle-xmark" : "fa-triangle-exclamation");
+        el.innerHTML = `<i class="fa-solid ${iconCls}"></i> ${escapeHtml(text)}`;
+        el.style.background = badgeBg;
+        el.style.color = badgeColor;
+    });
+    if (satPill) {
+        const satIcon = f.apiConnected && !f.usingCache ? "fa-circle-check" : "fa-clock-rotate-left";
+        satPill.innerHTML = `<i class="fa-solid ${satIcon}"></i> ${escapeHtml(text)}`;
+    }
+
+    const setSvc = (id, label, online) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerText = label;
+        el.className = online ? "service-badge online" : "service-badge";
+        if (!online) {
+            el.style.background = "rgba(245, 158, 11, 0.18)";
+            el.style.color = "#fbbf24";
+        } else {
+            el.style.background = "";
+            el.style.color = "";
+        }
+    };
+
+    const firmsTxt = !f.apiConnected ? (f.usingCache ? "Cached" : "Offline") : (f.firmsKeyConfigured ? "Online" : "Unconfigured");
+    const dbTxt = !f.apiConnected ? (f.usingCache ? "Cached" : "Offline") : (f.isPersistentDb ? "Neon PG" : (f.databaseProvider || "Checking"));
+    const mlTxt = !f.mlModelStatus ? (f.apiConnected ? "Checking" : "Cached") : (f.mlModelStatus.includes("TRAINED") ? "Trained ML" : "Rules Mode");
+    const osmTxt = f.apiConnected ? "Online" : (f.usingCache ? "Cached" : "Offline");
+    const stacTxt = f.apiConnected ? "On-Demand" : "Offline";
+
+    setSvc("dash-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true);
+    setSvc("alerts-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true);
+    setSvc("dash-svc-db", dbTxt, f.apiConnected && f.isPersistentDb === true);
+    setSvc("alerts-svc-db", dbTxt, f.apiConnected && f.isPersistentDb === true);
+    setSvc("dash-svc-stac", stacTxt, f.apiConnected);
+    setSvc("alerts-svc-stac", stacTxt, f.apiConnected);
+    setSvc("dash-svc-ml", mlTxt, Boolean(f.mlModelStatus && f.mlModelStatus.includes("TRAINED")));
+    setSvc("alerts-svc-ml", mlTxt, Boolean(f.mlModelStatus && f.mlModelStatus.includes("TRAINED")));
+    setSvc("dash-svc-osm", osmTxt, f.apiConnected);
+    setSvc("alerts-svc-osm", osmTxt, f.apiConnected);
+}
+window.updateSystemHealthBadges = updateSystemHealthBadges;
 
 function _formatFreshnessTs(isoOrDate) {
     if (!isoOrDate) return "Unavailable";
@@ -367,6 +471,8 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
         ].join(" | ");
     }
 
+    updateSystemHealthBadges();
+
     const syncBadge = document.getElementById("auto-sync-badge");
     if (syncBadge) {
         if (fState.backgroundScanEnabled) {
@@ -403,7 +509,7 @@ try { localStorage.removeItem("agnisanket_cache_hotspots"); } catch (_) {}
 
 function getCacheUserScope() {
     try {
-        const u = currentUser || JSON.parse(localStorage.getItem("current_user") || "null");
+        const u = currentUser || JSON.parse(sessionStorage.getItem("current_user") || "null");
         if (u && u.username && u.role) {
             return `${String(u.role).trim().toUpperCase()}:${String(u.username).trim()}`;
         }
@@ -860,28 +966,49 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
             return null;
         }
 
-        try {
+        const attemptFetch = async (timeoutMs) => {
             const controller = new AbortController();
-            const timeoutMs = options.timeout || 15000;
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
             const fetchOpts = { ...options, signal: options.signal || controller.signal };
             delete fetchOpts.timeout;
-
-            const res = await fetch(apiUrl, fetchOpts);
-            clearTimeout(timeoutId);
-            const contentType = res.headers.get("content-type") || "";
-            if (res.ok && contentType.includes("application/json")) {
-                updateDataSourceBanner(true, apiUrl);
-                const data = await res.json();
-                if (isGetMethod) {
-                    if (apiUrl.includes("/api/stats")) setCachedApiData("agnisanket_cache_stats", data);
-                    else if (apiUrl.includes("/api/facilities")) setCachedApiData("agnisanket_cache_facilities", data);
+            delete fetchOpts.noRetry;
+            try {
+                const res = await fetch(apiUrl, fetchOpts);
+                clearTimeout(timeoutId);
+                const contentType = res.headers.get("content-type") || "";
+                if (res.ok && contentType.includes("application/json")) {
+                    const data = await res.json();
+                    return { ok: true, data };
                 }
-                return data;
+                return { ok: false, status: res.status };
+            } catch (err) {
+                clearTimeout(timeoutId);
+                return { ok: false, status: 0, error: err };
             }
-        } catch (err) {
-            console.warn(`[AgniSanket] Live API request failed for ${apiUrl}:`, err.message);
+        };
+
+        let result = await attemptFetch(options.timeout || 15000);
+        // Handle Render Free cold wakeup / transient 5xx cleanly with 1 automatic extended retry
+        if (!result.ok && !options.noRetry && isGetMethod && (!result.status || result.status >= 500)) {
+            const lbl = document.getElementById("data-source-label");
+            if (lbl && !window._agniFreshness?.usingCache) {
+                lbl.innerText = "Waking Backend (Retrying...)";
+            }
+            await new Promise(r => setTimeout(r, 1200));
+            result = await attemptFetch(25000);
         }
+
+        if (result.ok) {
+            if (window._agniFreshness) window._agniFreshness.statsFailed = false;
+            updateDataSourceBanner(true, apiUrl);
+            const data = result.data;
+            if (isGetMethod) {
+                if (apiUrl.includes("/api/stats")) setCachedApiData("agnisanket_cache_stats", data);
+                else if (apiUrl.includes("/api/facilities")) setCachedApiData("agnisanket_cache_facilities", data);
+            }
+            return data;
+        }
+        console.warn(`[AgniSanket] Live API request failed for ${apiUrl}:`, result.error ? result.error.message : `HTTP ${result.status}`);
 
         updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: "static-fallback" });
         if (fallbackPath) {
@@ -3634,32 +3761,39 @@ async function pollUpdates() {
 
 let _statsHasLiveLoaded = false;
 
-function applyDashboardStatsData(data) {
+function applyDashboardStatsData(data, options = {}) {
     if (!data) return;
+    const isFromCache = Boolean(options.fromCache);
     const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.innerText = val; };
-    setVal("stat-raw-hotspots", data.total_raw_detections != null ? data.total_raw_detections : 0);
-    setVal("stat-total-clusters", data.total_clusters != null ? data.total_clusters : (allClusters ? allClusters.length : 0));
-    setVal("stat-clusters", data.total_clusters != null ? data.total_clusters : (allClusters ? allClusters.length : 0));
+
+    setVal("stat-raw-hotspots", data.total_raw_detections != null ? data.total_raw_detections : "--");
+    setVal("stat-total-clusters", data.total_clusters != null ? data.total_clusters : (allClusters && allClusters.length ? allClusters.length : "--"));
+    setVal("stat-clusters", data.total_clusters != null ? data.total_clusters : (allClusters && allClusters.length ? allClusters.length : "--"));
 
     const highRiskTotal = (allClusters && allClusters.length > 0)
         ? allClusters.filter(isClusterHighRisk).length
-        : (data.high_risk_anomalies != null ? data.high_risk_anomalies : 0);
+        : (data.high_risk_anomalies != null ? data.high_risk_anomalies : "--");
     setVal("stat-high-risk", highRiskTotal);
-    setVal("stat-osm-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : 0);
-    setVal("stat-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : 0);
+    setVal("stat-osm-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : "--");
+    setVal("stat-facilities", data.industrial_facilities_tracked != null ? data.industrial_facilities_tracked : "--");
 
     if (window._agniFreshness) {
         if (data.latest_satellite_observation !== undefined) window._agniFreshness.latestSatelliteObservation = data.latest_satellite_observation;
         if (data.last_successful_ingestion !== undefined) window._agniFreshness.lastSuccessfulIngestion = data.last_successful_ingestion;
         if (data.observation_age_hours !== undefined) window._agniFreshness.observationAgeHours = data.observation_age_hours;
-        if (data.data_freshness !== undefined) window._agniFreshness.dataFreshness = data.data_freshness;
+        if (!isFromCache && data.data_freshness !== undefined) window._agniFreshness.dataFreshness = data.data_freshness;
         if (data.background_scan_enabled !== undefined) window._agniFreshness.backgroundScanEnabled = Boolean(data.background_scan_enabled);
         if (data.database_provider !== undefined) window._agniFreshness.databaseProvider = data.database_provider;
+        if (data.is_persistent_db !== undefined) window._agniFreshness.isPersistentDb = Boolean(data.is_persistent_db);
+        if (data.firms_key_configured !== undefined) window._agniFreshness.firmsKeyConfigured = Boolean(data.firms_key_configured);
+        if (data.ml_model_status !== undefined) window._agniFreshness.mlModelStatus = data.ml_model_status;
+        window._agniFreshness.statsLoaded = !isFromCache;
+        if (!isFromCache) window._agniFreshness.statsFailed = false;
         updateDataSourceBanner(isLiveApiConnected);
     }
 
     // Automatically refresh hotspots when backend live /api/stats reports newer observations or cluster changes
-    if (_statsHasLiveLoaded && data && (data.latest_satellite_observation || data.total_clusters != null)) {
+    if (_statsHasLiveLoaded && !isFromCache && data && (data.latest_satellite_observation || data.total_clusters != null)) {
         const statsObs = data.latest_satellite_observation || "";
         const statsCount = data.total_clusters ?? "";
         const loadedMeta = window._agniLoadedHotspotsMeta;
@@ -3684,27 +3818,51 @@ function applyDashboardStatsData(data) {
             badge.innerHTML = `<i class="fa-solid fa-list-check"></i> Evidence Rules Mode (${data.verified_human_labels || 0} verified labels)`;
         }
     }
-    renderReportsViewData();
+    if (typeof renderReportsViewData === "function") {
+        setTimeout(() => renderReportsViewData(), 0);
+    }
 }
 
 async function loadDashboardStats(silent = false) {
+    let hasCachedStats = false;
     // SWR Hydration: Immediately populate UI with valid cached stats if live stats have not yet arrived
     if (!_statsHasLiveLoaded) {
         const cached = getCachedApiData("agnisanket_cache_stats");
         if (cached && cached.data) {
+            hasCachedStats = true;
             window._agniFreshness.usingCache = true;
             window._agniFreshness.cacheSource = "localStorage";
             window._agniFreshness.dataFreshness = "CACHED";
-            applyDashboardStatsData(cached.data);
+            applyDashboardStatsData(cached.data, { fromCache: true });
         }
     }
     try {
-        const data = await fetchWithFallback(`${API_BASE}/api/stats`, "data/stats.json");
-        if (data) {
+        const fallback = hasCachedStats ? null : "data/stats.json";
+        const data = await fetchWithFallback(`${API_BASE}/api/stats`, fallback);
+        if (data && isLiveApiConnected) {
             _statsHasLiveLoaded = true;
-            applyDashboardStatsData(data);
+            applyDashboardStatsData(data, { fromCache: false });
+        } else if (data && !hasCachedStats) {
+            // Static fallback when offline and no prior user cache exists
+            applyDashboardStatsData(data, { fromCache: true });
+        } else if (!hasCachedStats) {
+            if (window._agniFreshness) {
+                window._agniFreshness.statsFailed = true;
+                updateDataSourceBanner(false, "", { usingCache: Boolean(allClusters && allClusters.length > 0), cacheSource: window._agniFreshness.cacheSource });
+            }
+            const setMissing = (id) => {
+                const el = document.getElementById(id);
+                if (el && (el.innerText === "0" || el.innerText.trim() === "")) el.innerText = "--";
+            };
+            setMissing("stat-raw-hotspots");
+            setMissing("stat-facilities");
+            setMissing("stat-osm-facilities");
         }
     } catch (err) {
+        if (window._agniFreshness) {
+            window._agniFreshness.statsFailed = true;
+            updateSystemHealthBadges();
+        }
         if (!silent) console.error("Error loading stats:", err);
     }
 }
@@ -3872,6 +4030,114 @@ window.resetAnalystFilters = resetAnalystFilters;
 
 let _hotspotsHasLiveLoaded = false;
 let _isHotspotFetchInFlight = false;
+let _activeHotspotRenderToken = 0;
+
+function _buildClusterPopupHtml(c, displayNum, cLat, cLon, numConstituents, maxHotspotRisk, maxRiskClass, maxTierLabel, tempFormatted, siteFormatted, distFormatted) {
+    return `
+        <div class="map-tactical-popup">
+            <div class="popup-title-bar" style="background: rgba(212, 160, 23, 0.2); border-bottom: 1px solid rgba(212, 160, 23, 0.4);">
+                <span><i class="fa-solid fa-fire-flame-curved" style="color: #D4A017;"></i> Cluster C-${displayNum}</span>
+                <span class="popup-risk-tag" style="background: rgba(212, 160, 23, 0.25); color: #FEF08A; border: 1px solid #D4A017;">${numConstituents} Hotspots</span>
+            </div>
+            <div class="popup-body">
+                <div class="popup-row"><b>Cluster Identifier:</b> <span class="font-mono" style="color:#D4A017;">C-${displayNum}</span></div>
+                <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E</span></div>
+                <div class="popup-row"><b>Classification:</b> <span>${c.predicted_class}</span></div>
+                <div class="popup-row"><b>Hotspots in Cluster:</b> <span>${numConstituents}</span></div>
+                <div class="popup-row"><b>Max Hotspot Risk:</b> <span class="popup-risk-tag ${maxRiskClass}">${maxTierLabel} (${maxHotspotRisk}/100)</span></div>
+                <div class="popup-row"><b>Max FRP:</b> <span>${c.max_frp} MW</span></div>
+                <div class="popup-row"><b>Max Temp:</b> <span>${tempFormatted}</span></div>
+                <div class="popup-row"><b>Industrial Site:</b> <span>${siteFormatted}</span></div>
+                <div class="popup-row"><b>Industrial Distance:</b> <span>${distFormatted}</span></div>
+                <div class="popup-row"><b>Satellite:</b> <span style="color:#D4A017;">${c.satellite_status}</span></div>
+                <div class="popup-actions">
+                    <button type="button" class="btn-popup-evidence" data-cluster-id="${c.id}" onclick="openSatelliteEvidenceModal(${c.id}, null)">
+                        <i class="fa-solid fa-file-shield"></i> Satellite Verification
+                    </button>
+                    <button type="button" class="btn-popup-3d" data-cluster-id="${c.id}" data-display-id="${displayNum}" data-lat="${cLat}" data-lon="${cLon}" onclick="open3DViewer(${c.id}, ${cLat}, ${cLon})">
+                        <i class="fa-solid fa-cube"></i> 3D View
+                    </button>
+                    <button type="button" class="btn-popup-inspect" onclick="openDrawer(${c.id})">
+                        <i class="fa-solid fa-circle-info"></i> Full Details
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function _buildRawHotspotPopupHtml(c, displayNum, h, hLat, hLon, hScore, hRiskClass, hColor, hLevel) {
+    return `
+        <div class="map-tactical-popup">
+            <div class="popup-title-bar ${hRiskClass.replace('risk-', '')}">
+                <span><i class="fa-solid fa-fire" style="color: ${hColor};"></i> Hotspot #${h.id}</span>
+                <span class="popup-risk-tag ${hRiskClass.replace('risk-', '')}">${hLevel} (${hScore}/100)</span>
+            </div>
+            <div class="popup-body">
+                <div class="popup-row"><b>Parent Cluster:</b> <span class="font-mono" style="color: #D4A017;">Cluster C-${displayNum}</span></div>
+                <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${hLat.toFixed(4)}°N, ${hLon.toFixed(4)}°E</span></div>
+                <div class="popup-row"><b>Individual Risk Score:</b> <span class="popup-risk-tag ${hRiskClass.replace('risk-', '')}">${hLevel} (${hScore}/100)</span></div>
+                <div class="popup-row"><b>FRP:</b> <span>${h.frp} MW</span></div>
+                <div class="popup-row"><b>Brightness Temp:</b> <span>${h.brightness ? h.brightness + ' K' : 'UNAVAILABLE'}</span></div>
+                <div class="popup-row"><b>Confidence:</b> <span>${h.confidence}%</span></div>
+                <div class="popup-row"><b>Satellite:</b> <span>${h.satellite || 'VIIRS'}</span></div>
+                <div class="popup-actions">
+                    <button type="button" class="btn-popup-inspect" onclick="openDrawer(${c.id}, ${h.id})">
+                        <i class="fa-solid fa-circle-info"></i> Hotspot Details
+                    </button>
+                    <button type="button" class="btn-popup-evidence" data-cluster-id="${c.id}" data-hotspot-id="${h.id}" onclick="openSatelliteEvidenceModal(${c.id}, ${h.id})">
+                        <i class="fa-solid fa-file-shield"></i> Satellite Verification
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function _buildClusterCardEl(c, displayNum, cLat, cLon, maxHotspotRisk, maxRiskClass, maxTierLabel, siteFormatted, distFormatted) {
+    const card = document.createElement("div");
+    card.className = "incident-card";
+    if (selectedClusterId === c.id) {
+        card.classList.add("active");
+    }
+    card.id = `card-${c.id}`;
+    card.setAttribute("data-cluster-id", c.id);
+    card.setAttribute("data-display-id", displayNum);
+    card.setAttribute("data-lat", cLat);
+    card.setAttribute("data-lon", cLon);
+    card.innerHTML = `
+        <div class="incident-card-header">
+            <div class="inc-title-col">
+                <div class="inc-cluster-id">
+                    <i class="fa-solid fa-fire-flame-curved inc-cluster-icon" style="color: #D4A017;"></i>
+                    <span>Cluster C-${displayNum}</span>
+                </div>
+                <span class="inc-coords font-mono"><i class="fa-solid fa-location-dot"></i> ${cLat.toFixed(3)}°N, ${cLon.toFixed(3)}°E</span>
+            </div>
+            <div class="inc-risk-badge ${maxRiskClass}" title="Max Hotspot Risk: ${maxHotspotRisk}/100 (${maxTierLabel})">
+                <span class="risk-badge-lbl">RISK: ${maxTierLabel}</span>
+                <span class="risk-badge-num">${maxHotspotRisk}</span>
+            </div>
+        </div>
+        <div class="inc-card-body">
+            <div class="inc-meta-row">
+                <span class="inc-class-tag">${c.predicted_class}</span>
+                <span class="inc-frp-tag font-mono"><i class="fa-solid fa-bolt"></i> ${c.max_frp} MW</span>
+            </div>
+        </div>
+        <div class="inc-industry-row">
+            <div class="inc-industry-site" title="Industrial Site: ${siteFormatted}">
+                <span class="inc-lbl"><i class="fa-solid fa-industry"></i> Site:</span>
+                <span class="inc-val site-name-text site-truncate">${siteFormatted}</span>
+            </div>
+            <div class="inc-industry-dist">
+                <span class="inc-lbl">Dist:</span>
+                <span class="inc-val font-mono">${distFormatted}</span>
+            </div>
+        </div>
+    `;
+    return card;
+}
 
 function renderHotspotsUI(clusters, silent = false) {
     if (!clusters || !Array.isArray(clusters)) return;
@@ -3888,8 +4154,19 @@ function renderHotspotsUI(clusters, silent = false) {
         return;
     }
     window._lastHotspotDataSignature = dataSignature;
+    const renderToken = ++_activeHotspotRenderToken;
 
     const incidentList = document.getElementById("cluster-list-container") || document.getElementById("incident-list");
+    if (incidentList && !incidentList._delegatedClickBound) {
+        incidentList._delegatedClickBound = true;
+        incidentList.addEventListener("click", (ev) => {
+            const cardEl = ev.target.closest(".incident-card[data-cluster-id]");
+            if (cardEl) {
+                const cid = Number(cardEl.getAttribute("data-cluster-id")) || cardEl.getAttribute("data-cluster-id");
+                openDrawer(cid);
+            }
+        });
+    }
 
     if (hotspotLayerGroup) hotspotLayerGroup.clearLayers();
     if (incidentList) incidentList.innerHTML = "";
@@ -3905,6 +4182,7 @@ function renderHotspotsUI(clusters, silent = false) {
     if (invQueueBadge) invQueueBadge.innerText = `${allClusters ? allClusters.length : clusters.length} Clusters`;
 
     if (clusters.length === 0) {
+        window.hotspotMarkers = [];
         if (incidentList) {
             incidentList.innerHTML = `
                 <div class="empty-state">
@@ -3919,9 +4197,10 @@ function renderHotspotsUI(clusters, silent = false) {
         return;
     }
 
-    const hotspotMarkers = [];
-
-    clusters.forEach(c => {
+    // Prepare metadata maps and per-cluster metadata synchronously (<15ms for 2500 clusters)
+    const prepared = [];
+    for (let idx = 0; idx < clusters.length; idx++) {
+        const c = clusters[idx];
         normalizeClusterObject(c);
         clusterMap[c.id] = c;
         const displayNum = c.display_id || c.cluster_number || c.id;
@@ -3930,13 +4209,16 @@ function renderHotspotsUI(clusters, silent = false) {
         displayClusterMap[`C-${displayNum}`] = c;
         displayClusterMap[`c-${displayNum}`] = c;
 
-        const constituentHotspots = c.hotspots || [];
-        const numConstituents = constituentHotspots.length || 1;
+        const cLat = Number(c.centroid_lat ?? c.latitude ?? c.lat);
+        const cLon = Number(c.centroid_lon ?? c.longitude ?? c.lon);
+        if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) continue;
 
+        const constituentHotspots = c.hotspots || [];
         let maxHotspotRisk = 0;
-        constituentHotspots.forEach(h => {
-            if (h.risk_score && h.risk_score > maxHotspotRisk) maxHotspotRisk = h.risk_score;
-        });
+        for (let hi = 0; hi < constituentHotspots.length; hi++) {
+            const rs = constituentHotspots[hi].risk_score;
+            if (rs && rs > maxHotspotRisk) maxHotspotRisk = rs;
+        }
         if (maxHotspotRisk === 0 && c.risk_score) maxHotspotRisk = c.risk_score;
 
         let maxRiskClass = "low";
@@ -3947,209 +4229,179 @@ function renderHotspotsUI(clusters, silent = false) {
         } else if (maxHotspotRisk > 40) {
             maxRiskClass = "med";
             maxTierLabel = "MEDIUM";
-        } else {
-            maxRiskClass = "low";
-            maxTierLabel = "LOW";
         }
 
-        const cLat = Number(c.centroid_lat ?? c.latitude ?? c.lat);
-        const cLon = Number(c.centroid_lon ?? c.longitude ?? c.lon);
-        if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) return;
+        const tempFormatted = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : "UNAVAILABLE";
+        const distFormatted = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined)
+            ? `${c.dist_to_nearest_industry_km} km`
+            : "None";
+        let siteFormatted = c.nearest_industry_name || "None";
+        if (siteFormatted.startsWith("NO_NEARBY") || siteFormatted === "None") {
+            siteFormatted = "No Nearby Facility";
+        }
+        prepared.push({
+            c, displayNum, cLat, cLon, constituentHotspots,
+            numConstituents: constituentHotspots.length || 1,
+            maxHotspotRisk, maxRiskClass, maxTierLabel,
+            tempFormatted, distFormatted, siteFormatted
+        });
+    }
 
-        const clusterMarker = L.marker([cLat, cLon], {
-            pane: 'thermalHotspotPane',
+    const hotspotMarkers = [];
+    window.hotspotMarkers = hotspotMarkers;
+
+    const buildCentroidMarker = (item) => {
+        const marker = L.marker([item.cLat, item.cLon], {
+            pane: "thermalHotspotPane",
             icon: L.divIcon({
-                className: 'hotspot-marker-wrap',
-                html: `
-                    <div class="hotspot-tactical-pin" title="Cluster C-${displayNum} (Neutral Gold #D4A017) | Constituent Hotspots: ${numConstituents}">
-                        <span class="hotspot-dot"></span>
-                        <span class="cluster-id-tag">C-${displayNum}</span>
-                    </div>
-                `,
+                className: "hotspot-marker-wrap",
+                html: `<div class="hotspot-tactical-pin" title="Cluster C-${item.displayNum} | Hotspots: ${item.numConstituents}"><span class="hotspot-dot"></span><span class="cluster-id-tag">C-${item.displayNum}</span></div>`,
                 iconSize: [44, 16],
                 iconAnchor: [4, 8]
             })
         });
+        marker.riskScore = item.maxHotspotRisk;
+        marker.clusterId = item.c.id;
+        marker.displayId = item.displayNum;
+        marker.bindPopup(() => _buildClusterPopupHtml(
+            item.c, item.displayNum, item.cLat, item.cLon, item.numConstituents,
+            item.maxHotspotRisk, item.maxRiskClass, item.maxTierLabel,
+            item.tempFormatted, item.siteFormatted, item.distFormatted
+        ), { className: "custom-tactical-popup-wrap" });
+        marker.on("click", () => openDrawer(item.c.id));
+        return marker;
+    };
 
-        clusterMarker.riskScore = maxHotspotRisk;
-        clusterMarker.clusterId = c.id;
-        clusterMarker.displayId = displayNum;
-
-        const tempFormatted = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : 'UNAVAILABLE';
-        const distFormatted = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined)
-            ? `${c.dist_to_nearest_industry_km} km`
-            : 'None';
-        let siteFormatted = c.nearest_industry_name || 'None';
-        if (siteFormatted.startsWith('NO_NEARBY') || siteFormatted === 'None') {
-            siteFormatted = 'No Nearby Facility';
-        }
-
-        clusterMarker.bindPopup(`
-            <div class="map-tactical-popup">
-                <div class="popup-title-bar" style="background: rgba(212, 160, 23, 0.2); border-bottom: 1px solid rgba(212, 160, 23, 0.4);">
-                    <span><i class="fa-solid fa-fire-flame-curved" style="color: #D4A017;"></i> Cluster C-${displayNum}</span>
-                    <span class="popup-risk-tag" style="background: rgba(212, 160, 23, 0.25); color: #FEF08A; border: 1px solid #D4A017;">${numConstituents} Hotspots</span>
-                </div>
-                <div class="popup-body">
-                    <div class="popup-row"><b>Cluster Identifier:</b> <span class="font-mono" style="color:#D4A017;">C-${displayNum}</span></div>
-                    <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E</span></div>
-                    <div class="popup-row"><b>Classification:</b> <span>${c.predicted_class}</span></div>
-                    <div class="popup-row"><b>Hotspots in Cluster:</b> <span>${numConstituents}</span></div>
-                    <div class="popup-row"><b>Max Hotspot Risk:</b> <span class="popup-risk-tag ${maxRiskClass}">${maxTierLabel} (${maxHotspotRisk}/100)</span></div>
-                    <div class="popup-row"><b>Max FRP:</b> <span>${c.max_frp} MW</span></div>
-                    <div class="popup-row"><b>Max Temp:</b> <span>${tempFormatted}</span></div>
-                    <div class="popup-row"><b>Industrial Site:</b> <span>${siteFormatted}</span></div>
-                    <div class="popup-row"><b>Industrial Distance:</b> <span>${distFormatted}</span></div>
-                    <div class="popup-row"><b>Satellite:</b> <span style="color:#D4A017;">${c.satellite_status}</span></div>
-                    <div class="popup-actions">
-                        <button type="button" class="btn-popup-evidence" data-cluster-id="${c.id}" onclick="openSatelliteEvidenceModal(${c.id}, null)">
-                            <i class="fa-solid fa-file-shield"></i> Satellite Verification
-                        </button>
-                        <button type="button" class="btn-popup-3d" data-cluster-id="${c.id}" data-display-id="${displayNum}" data-lat="${cLat}" data-lon="${cLon}" onclick="open3DViewer(${c.id}, ${cLat}, ${cLon})">
-                            <i class="fa-solid fa-cube"></i> 3D View
-                        </button>
-                        <button type="button" class="btn-popup-inspect" onclick="openDrawer(${c.id})">
-                            <i class="fa-solid fa-circle-info"></i> Full Details
-                        </button>
-                    </div>
-                </div>
-            </div>
-        `, { className: 'custom-tactical-popup-wrap' });
-
-        clusterMarker.on('click', () => openDrawer(c.id));
-        hotspotMarkers.push(clusterMarker);
-
-        const filterVal = riskVal;
-        constituentHotspots.forEach(h => {
+    const appendChildMarkersForItem = (item, batchOut) => {
+        const list = item.constituentHotspots;
+        for (let i = 0; i < list.length; i++) {
+            const h = list[i];
             const hLat = Number(h.latitude ?? h.lat);
             const hLon = Number(h.longitude ?? h.lon);
-            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) return;
+            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) continue;
 
             const hScore = h.risk_score !== undefined && h.risk_score !== null ? Number(h.risk_score) : 0;
-            if (filterVal === "high" && !(hScore > 70)) return;
-            if (filterVal === "med" && !(hScore > 40 && hScore <= 70)) return;
-            if (filterVal === "low" && !(hScore <= 40)) return;
+            if (riskVal === "high" && !(hScore > 70)) continue;
+            if (riskVal === "med" && !(hScore > 40 && hScore <= 70)) continue;
+            if (riskVal === "low" && !(hScore <= 40)) continue;
 
-            let hRiskClass = "risk-low";
-            let hColor = "#22C55E";
-            let hLevel = "LOW";
-            if (hScore > 70) {
-                hRiskClass = "risk-high";
-                hColor = "#EF4444";
-                hLevel = "HIGH";
-            } else if (hScore > 40) {
-                hRiskClass = "risk-med";
-                hColor = "#F97316";
-                hLevel = "MEDIUM";
-            }
+            let hRiskClass = "risk-low", hColor = "#22C55E", hLevel = "LOW";
+            if (hScore > 70) { hRiskClass = "risk-high"; hColor = "#EF4444"; hLevel = "HIGH"; }
+            else if (hScore > 40) { hRiskClass = "risk-med"; hColor = "#F97316"; hLevel = "MEDIUM"; }
 
             const hMarker = L.marker([hLat, hLon], {
-                pane: 'thermalHotspotPane',
+                pane: "thermalHotspotPane",
                 icon: L.divIcon({
-                    className: 'raw-hotspot-marker-wrap',
-                    html: `<div class="raw-hotspot-dot ${hRiskClass}" title="FIRMS Hotspot #${h.id} | Risk: ${hScore}/100 (${hLevel}) | FRP: ${h.frp} MW | Temp: ${h.brightness ? h.brightness + 'K' : 'UNAVAILABLE'} | Conf: ${h.confidence}%"></div>`,
+                    className: "raw-hotspot-marker-wrap",
+                    html: `<div class="raw-hotspot-dot ${hRiskClass}" title="FIRMS Hotspot #${h.id} | Risk: ${hScore}/100"></div>`,
                     iconSize: [8, 8],
                     iconAnchor: [4, 4]
                 })
             });
-
             hMarker.riskScore = hScore;
-            hMarker.on('click', () => openDrawer(c.id, h.id));
-            hMarker.bindPopup(`
-                <div class="map-tactical-popup">
-                    <div class="popup-title-bar ${hRiskClass.replace('risk-', '')}">
-                        <span><i class="fa-solid fa-fire" style="color: ${hColor};"></i> Hotspot #${h.id}</span>
-                        <span class="popup-risk-tag ${hRiskClass.replace('risk-', '')}">${hLevel} (${hScore}/100)</span>
-                    </div>
-                    <div class="popup-body">
-                        <div class="popup-row"><b>Parent Cluster:</b> <span class="font-mono" style="color: #D4A017;">Cluster C-${displayNum}</span></div>
-                        <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${hLat.toFixed(4)}°N, ${hLon.toFixed(4)}°E</span></div>
-                        <div class="popup-row"><b>Individual Risk Score:</b> <span class="popup-risk-tag ${hRiskClass.replace('risk-', '')}">${hLevel} (${hScore}/100)</span></div>
-                        <div class="popup-row"><b>FRP:</b> <span>${h.frp} MW</span></div>
-                        <div class="popup-row"><b>Brightness Temp:</b> <span>${h.brightness ? h.brightness + ' K' : 'UNAVAILABLE'}</span></div>
-                        <div class="popup-row"><b>Confidence:</b> <span>${h.confidence}%</span></div>
-                        <div class="popup-row"><b>Satellite:</b> <span>${h.satellite || 'VIIRS'}</span></div>
-                        <div class="popup-actions">
-                            <button type="button" class="btn-popup-inspect" onclick="openDrawer(${c.id}, ${h.id})">
-                                <i class="fa-solid fa-circle-info"></i> Hotspot Details
-                            </button>
-                            <button type="button" class="btn-popup-evidence" data-cluster-id="${c.id}" data-hotspot-id="${h.id}" onclick="openSatelliteEvidenceModal(${c.id}, ${h.id})">
-                                <i class="fa-solid fa-file-shield"></i> Satellite Verification
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            `, { className: 'custom-tactical-popup-wrap' });
-
+            hMarker.on("click", () => openDrawer(item.c.id, h.id));
+            hMarker.bindPopup(() => _buildRawHotspotPopupHtml(
+                item.c, item.displayNum, h, hLat, hLon, hScore, hRiskClass, hColor, hLevel
+            ), { className: "custom-tactical-popup-wrap" });
+            batchOut.push(hMarker);
             hotspotMarkers.push(hMarker);
-        });
-
-        const card = document.createElement("div");
-        card.className = "incident-card";
-        if (selectedClusterId === c.id) {
-            card.classList.add("active");
         }
+    };
 
-        card.id = `card-${c.id}`;
-        card.setAttribute("data-cluster-id", c.id);
-        card.setAttribute("data-display-id", displayNum);
-        card.setAttribute("data-lat", cLat);
-        card.setAttribute("data-lon", cLon);
-
-        card.innerHTML = `
-            <div class="incident-card-header">
-                <div class="inc-title-col">
-                    <div class="inc-cluster-id">
-                        <i class="fa-solid fa-fire-flame-curved inc-cluster-icon" style="color: #D4A017;"></i>
-                        <span>Cluster C-${displayNum}</span>
-                    </div>
-                    <span class="inc-coords font-mono"><i class="fa-solid fa-location-dot"></i> ${cLat.toFixed(3)}°N, ${cLon.toFixed(3)}°E</span>
-                </div>
-                <div class="inc-risk-badge ${maxRiskClass}" title="Max Hotspot Risk: ${maxHotspotRisk}/100 (${maxTierLabel})">
-                    <span class="risk-badge-lbl">RISK: ${maxTierLabel}</span>
-                    <span class="risk-badge-num">${maxHotspotRisk}</span>
-                </div>
-            </div>
-            <div class="inc-card-body">
-                <div class="inc-meta-row">
-                    <span class="inc-class-tag">${c.predicted_class}</span>
-                    <span class="inc-frp-tag font-mono"><i class="fa-solid fa-bolt"></i> ${c.max_frp} MW</span>
-                </div>
-            </div>
-            <div class="inc-industry-row">
-                <div class="inc-industry-site" title="Industrial Site: ${siteFormatted}">
-                    <span class="inc-lbl"><i class="fa-solid fa-industry"></i> Site:</span>
-                    <span class="inc-val site-name-text site-truncate">${siteFormatted}</span>
-                </div>
-                <div class="inc-industry-dist">
-                    <span class="inc-lbl">Dist:</span>
-                    <span class="inc-val font-mono">${distFormatted}</span>
-                </div>
-            </div>
-        `;
-        card.addEventListener("click", () => openDrawer(c.id));
-        clusterCards[c.id] = card;
-        if (incidentList) incidentList.appendChild(card);
-    });
-
-    if (hotspotLayerGroup) {
-        if (typeof hotspotLayerGroup.addLayers === 'function') {
-            hotspotLayerGroup.addLayers(hotspotMarkers);
+    const addMarkersBatch = (batch) => {
+        if (!hotspotLayerGroup || batch.length === 0) return;
+        if (typeof hotspotLayerGroup.addLayers === "function") {
+            hotspotLayerGroup.addLayers(batch);
         } else {
-            hotspotMarkers.forEach(m => hotspotLayerGroup.addLayer(m));
+            for (let i = 0; i < batch.length; i++) hotspotLayerGroup.addLayer(batch[i]);
         }
-    }
-    window.hotspotMarkers = hotspotMarkers;
-    console.log(`[AgniSanket SWR] Map Markers Rendered: ${hotspotMarkers.length} (Tactical Centroid Pins + Risk Dots)`);
+    };
 
-    if (is3DMode) {
-        render3DHotspots();
+    // Frame 1: Render first 60 visible sidebar cards and first 300 centroid markers immediately
+    const INITIAL_CARDS = Math.min(60, prepared.length);
+    const INITIAL_PINS = Math.min(300, prepared.length);
+
+    if (incidentList) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < INITIAL_CARDS; i++) {
+            const it = prepared[i];
+            const card = _buildClusterCardEl(it.c, it.displayNum, it.cLat, it.cLon, it.maxHotspotRisk, it.maxRiskClass, it.maxTierLabel, it.siteFormatted, it.distFormatted);
+            clusterCards[it.c.id] = card;
+            frag.appendChild(card);
+        }
+        incidentList.appendChild(frag);
     }
 
-    renderSatelliteViewData();
-    renderMLViewData();
-    renderAlertsViewData();
-    renderReportsViewData();
+    const initialBatch = [];
+    for (let i = 0; i < INITIAL_PINS; i++) {
+        const cm = buildCentroidMarker(prepared[i]);
+        initialBatch.push(cm);
+        hotspotMarkers.push(cm);
+    }
+    addMarkersBatch(initialBatch);
+
+    // Phase 2 (non-blocking micro-chunks): finish remaining cards, centroid pins, child raw markers, and secondary views
+    let cardCursor = INITIAL_CARDS;
+    let markerCursor = 0; // Child markers for 0..INITIAL_PINS + centroid+child for INITIAL_PINS..end
+
+    const scheduleFrame = (fn) => setTimeout(fn, 0);
+
+    const runChunk = () => {
+        if (renderToken !== _activeHotspotRenderToken) return;
+
+        // 1. Append next batch of offscreen sidebar cards
+        if (incidentList && cardCursor < prepared.length) {
+            const cardEnd = Math.min(cardCursor + 300, prepared.length);
+            const frag = document.createDocumentFragment();
+            for (let i = cardCursor; i < cardEnd; i++) {
+                const it = prepared[i];
+                const card = _buildClusterCardEl(it.c, it.displayNum, it.cLat, it.cLon, it.maxHotspotRisk, it.maxRiskClass, it.maxTierLabel, it.siteFormatted, it.distFormatted);
+                clusterCards[it.c.id] = card;
+                frag.appendChild(card);
+            }
+            incidentList.appendChild(frag);
+            cardCursor = cardEnd;
+        }
+
+        // 2. Build & add next batch of map markers
+        if (markerCursor < prepared.length) {
+            const markerBatch = [];
+            const mEnd = Math.min(markerCursor + 250, prepared.length);
+            for (let i = markerCursor; i < mEnd; i++) {
+                const it = prepared[i];
+                if (i >= INITIAL_PINS) {
+                    const cm = buildCentroidMarker(it);
+                    markerBatch.push(cm);
+                    hotspotMarkers.push(cm);
+                }
+                appendChildMarkersForItem(it, markerBatch);
+            }
+            addMarkersBatch(markerBatch);
+            markerCursor = mEnd;
+        }
+
+        if (cardCursor < prepared.length || markerCursor < prepared.length) {
+            scheduleFrame(runChunk);
+            return;
+        }
+
+        console.log(`[AgniSanket SWR] Map Markers Rendered: ${hotspotMarkers.length} (Tactical Centroid Pins + Risk Dots)`);
+        if (is3DMode) render3DHotspots();
+        renderSatelliteViewData();
+        renderMLViewData();
+        renderAlertsViewData();
+        renderReportsViewData();
+    };
+
+    if (cardCursor < prepared.length || markerCursor < prepared.length) {
+        scheduleFrame(runChunk);
+    } else {
+        if (is3DMode) render3DHotspots();
+        renderSatelliteViewData();
+        renderMLViewData();
+        renderAlertsViewData();
+        renderReportsViewData();
+    }
 }
 
 async function loadHotspotClusters(silent = false, options = {}) {
@@ -4174,7 +4426,9 @@ async function loadHotspotClusters(silent = false, options = {}) {
             };
 
             const elStatClusters = document.getElementById("stat-clusters");
-            if (elStatClusters) elStatClusters.innerText = allClusters.length;
+            if (elStatClusters && (!window._agniFreshness?.statsLoaded || elStatClusters.innerText === "--")) {
+                elStatClusters.innerText = allClusters.length;
+            }
             const elStatTotalClusters = document.getElementById("stat-total-clusters");
             if (elStatTotalClusters) elStatTotalClusters.innerText = allClusters.length;
 
@@ -4206,7 +4460,8 @@ async function loadHotspotClusters(silent = false, options = {}) {
 
     try {
         const fetchOpts = hasRenderedFromCache ? { timeout: 15000 } : {};
-        const clustersData = await fetchWithFallback(`${API_BASE}/api/hotspots?risk_threshold=0.0`, "data/clusters.json", fetchOpts);
+        const fallback = hasRenderedFromCache ? null : "data/clusters.json";
+        const clustersData = await fetchWithFallback(`${API_BASE}/api/hotspots?risk_threshold=0.0`, fallback, fetchOpts);
         if (!clustersData || !Array.isArray(clustersData)) return;
         if (getCacheUserScope() !== scopeAtStart) return;
 
@@ -6190,34 +6445,59 @@ function isValidPageForRole(hashOrRoute, role) {
 }
 window.isValidPageForRole = isValidPageForRole;
 
+function _clearAllSessionAuthStorage() {
+    authToken = null;
+    currentUser = null;
+    try {
+        sessionStorage.removeItem("auth_token");
+        sessionStorage.removeItem("token");
+        sessionStorage.removeItem("current_user");
+        sessionStorage.removeItem("agnisanket_current_page");
+        sessionStorage.removeItem("agnisanket_target_route");
+        localStorage.removeItem("auth_token");
+        localStorage.removeItem("token");
+        localStorage.removeItem("current_user");
+        localStorage.removeItem("agnisanket_current_page");
+    } catch (_) {}
+}
+
 async function checkAuthSession() {
     isCheckingAuth = true;
     const initialHash = window.location.hash;
-    const storedPage = localStorage.getItem("agnisanket_current_page");
+    const storedPage = sessionStorage.getItem("agnisanket_current_page");
 
     if (!pendingPostAuthHash && initialHash && initialHash !== "#/login" && initialHash !== "#") {
         pendingPostAuthHash = initialHash;
         try {
             sessionStorage.setItem("agnisanket_target_route", initialHash);
-            localStorage.setItem("agnisanket_current_page", initialHash);
         } catch (_) {}
     }
 
+    authToken = sessionStorage.getItem("auth_token") || null;
     if (!authToken) {
-        currentUser = null;
+        _clearAllSessionAuthStorage();
         isCheckingAuth = false;
         updateAuthUI();
         return;
     }
 
     if (authToken.startsWith("demo-token-")) {
-        const savedUser = localStorage.getItem("current_user");
+        // Offline client demo session only: if backend is actually reachable, require a backend-issued JWT instead of trusting storage alone
+        const savedUser = sessionStorage.getItem("current_user");
+        let parsedUser = null;
         if (savedUser) {
-            try {
-                currentUser = JSON.parse(savedUser);
-            } catch (e) {
-                currentUser = null;
+            try { parsedUser = JSON.parse(savedUser); } catch (_) {}
+        }
+        try {
+            const pingRes = await safeFetchJson(`${API_BASE}/api/health`, { timeout: 3000 });
+            if (pingRes.ok) {
+                // Backend is reachable: unverified demo-token-* must not grant dashboard access
+                _clearAllSessionAuthStorage();
+            } else {
+                currentUser = parsedUser;
             }
+        } catch (_) {
+            currentUser = parsedUser;
         }
         isCheckingAuth = false;
     } else {
@@ -6228,26 +6508,19 @@ async function checkAuthSession() {
             const contentType = res.headers.get("content-type") || "";
             if (res.ok && contentType.includes("application/json")) {
                 currentUser = await res.json();
-                localStorage.setItem("current_user", JSON.stringify(currentUser));
+                sessionStorage.setItem("current_user", JSON.stringify(currentUser));
             } else if (res.status === 401 || res.status === 403) {
-                authToken = null;
-                localStorage.removeItem("auth_token");
-                localStorage.removeItem("token");
-                localStorage.removeItem("current_user");
-                localStorage.removeItem("agnisanket_current_page");
-                sessionStorage.removeItem("agnisanket_target_route");
-                currentUser = null;
+                _clearAllSessionAuthStorage();
             } else {
-                // Network glitch or offline mode: preserve cached session instead of logging out
-                const savedUser = localStorage.getItem("current_user");
+                const savedUser = sessionStorage.getItem("current_user");
                 if (savedUser) {
-                    try { currentUser = JSON.parse(savedUser); } catch (e) {}
+                    try { currentUser = JSON.parse(savedUser); } catch (e) { currentUser = null; }
                 }
             }
         } catch (e) {
-            const savedUser = localStorage.getItem("current_user");
+            const savedUser = sessionStorage.getItem("current_user");
             if (savedUser) {
-                try { currentUser = JSON.parse(savedUser); } catch (err) {}
+                try { currentUser = JSON.parse(savedUser); } catch (err) { currentUser = null; }
             }
         } finally {
             isCheckingAuth = false;
@@ -6270,7 +6543,7 @@ async function checkAuthSession() {
             else targetRoute = "#/dashboard";
         }
 
-        try { localStorage.setItem("agnisanket_current_page", targetRoute); } catch (_) {}
+        try { sessionStorage.setItem("agnisanket_current_page", targetRoute); } catch (_) {}
 
         if (window.location.hash !== targetRoute) {
             window.location.hash = targetRoute;
@@ -6287,15 +6560,14 @@ function handleHashRouting() {
             pendingPostAuthHash = window.location.hash;
             try {
                 sessionStorage.setItem("agnisanket_target_route", window.location.hash);
-                localStorage.setItem("agnisanket_current_page", window.location.hash);
             } catch (_) {}
         }
         return;
     }
 
-    if (!currentUser) {
-        if (window.location.hash && !window.location.hash.startsWith("#/login")) {
-            sessionStorage.setItem("agnisanket_target_route", window.location.hash);
+    if (!currentUser || !authToken) {
+        if (window.location.hash && !window.location.hash.startsWith("#/login") && window.location.hash !== "#") {
+            try { sessionStorage.setItem("agnisanket_target_route", window.location.hash); } catch (_) {}
         }
         updateAuthUI();
         checkLoginUrlParams();
@@ -6340,7 +6612,7 @@ function handleHashRouting() {
 
     const activeRoute = cleanHash || window.location.hash;
     if (activeRoute && activeRoute !== "#/login" && activeRoute !== "#") {
-        try { localStorage.setItem("agnisanket_current_page", activeRoute); } catch (_) {}
+        try { sessionStorage.setItem("agnisanket_current_page", activeRoute); } catch (_) {}
     }
 
     renderDashboardView(activeRoute);
@@ -6590,7 +6862,7 @@ function updateAuthUI() {
         // Route to appropriate view if on login or empty
         const currentHash = window.location.hash;
         if (!currentHash || currentHash === "#/login" || currentHash === "#") {
-            const savedRoute = localStorage.getItem("agnisanket_current_page") || sessionStorage.getItem("agnisanket_target_route");
+            const savedRoute = sessionStorage.getItem("agnisanket_current_page") || sessionStorage.getItem("agnisanket_target_route");
             sessionStorage.removeItem("agnisanket_target_route");
             if (savedRoute && savedRoute !== "#/login" && isValidPageForRole(savedRoute, currentUser.role)) {
                 window.location.hash = savedRoute;
@@ -6782,9 +7054,9 @@ async function launchDemoSession(role) {
         }
 
         authToken = sessionToken;
-        localStorage.setItem("auth_token", authToken);
-        localStorage.setItem("token", authToken);
-        localStorage.setItem("current_user", JSON.stringify(sessionUser));
+        sessionStorage.setItem("auth_token", authToken);
+        sessionStorage.setItem("token", authToken);
+        sessionStorage.setItem("current_user", JSON.stringify(sessionUser));
         currentUser = sessionUser;
 
         // Clear any stale route from previous sessions
@@ -6807,7 +7079,7 @@ async function launchDemoSession(role) {
         } else if (targetRole === "ANALYST") {
             targetHash = "#/dashboard";
         }
-        try { localStorage.setItem("agnisanket_current_page", targetHash); } catch (_) {}
+        try { sessionStorage.setItem("agnisanket_current_page", targetHash); } catch (_) {}
         window.location.hash = targetHash;
 
         updateAuthUI();
@@ -6905,9 +7177,9 @@ async function handleLoginSubmit(e) {
                 window._agniStatsRefreshTriggeredFor = null;
             }
             authToken = data.access_token;
-            localStorage.setItem("auth_token", authToken);
-            localStorage.setItem("token", authToken);
-            localStorage.setItem("current_user", JSON.stringify(data.user));
+            sessionStorage.setItem("auth_token", authToken);
+            sessionStorage.setItem("token", authToken);
+            sessionStorage.setItem("current_user", JSON.stringify(data.user));
             currentUser = data.user;
 
             // Route directly to respective dashboard or saved target route
@@ -6957,13 +7229,7 @@ async function handleLogout() {
     try {
         await fetch(`${API_BASE}/api/auth/logout`, { method: "POST" });
     } catch (e) {}
-    authToken = null;
-    localStorage.removeItem("auth_token");
-    localStorage.removeItem("token");
-    localStorage.removeItem("current_user");
-    localStorage.removeItem("agnisanket_current_page");
-    sessionStorage.removeItem("agnisanket_target_route");
-    currentUser = null;
+    _clearAllSessionAuthStorage();
     _hotspotsHasLiveLoaded = false;
     _statsHasLiveLoaded = false;
     allClusters = [];

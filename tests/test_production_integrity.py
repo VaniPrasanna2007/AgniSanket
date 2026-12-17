@@ -361,6 +361,35 @@ class TestProductionIntegrity(unittest.TestCase):
         res = json.loads(out.stdout.strip())
         self.assertLess(res["compactBytes"], res["rawBytes"])
 
+    def test_11_session_auth_status_and_incremental_render(self):
+        """Verify sessionStorage-scoped auth, restricted backend popup, honest status badges, and incremental rendering."""
+        with open("frontend/js/app.js", "r", encoding="utf-8") as f:
+            app_js = f.read()
+        with open("frontend/js/config.js", "r", encoding="utf-8") as f:
+            cfg_js = f.read()
+        with open("frontend/index.html", "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Session auth must use sessionStorage, not localStorage
+        self.assertIn('sessionStorage.getItem("auth_token")', app_js)
+        self.assertNotIn('localStorage.setItem("auth_token"', app_js)
+        self.assertNotIn('localStorage.setItem("current_user"', app_js)
+        self.assertNotIn('localStorage.setItem("agnisanket_current_page"', app_js)
+        self.assertIn("updateSystemHealthBadges", app_js)
+        self.assertIn("_activeHotspotRenderToken", app_js)
+        self.assertIn("createDocumentFragment", app_js)
+
+        # Config popup must be restricted and removed from #data-source-badge
+        self.assertNotIn('onclick="openBackendConfigModal()"', html)
+        self.assertIn("isAuthorizedDebug", cfg_js)
+
+        # Misleading static badges/counters removed from index.html
+        self.assertNotIn("100% HEALTH", html)
+        self.assertNotIn("100% Operational", html)
+        self.assertNotIn("608 Clusters", html)
+        self.assertNotIn("Trained (Active)", html)
+        self.assertNotIn("94.8%", html)
+
 
 if __name__ == "__main__":
     unittest.main()

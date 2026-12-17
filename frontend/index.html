@@ -293,9 +293,9 @@
             <!-- Right Telemetry & Actions Group (One Horizontal Row) -->
             <div class="header-actions">
                 <div class="header-system-status-badge" id="header-system-status-badge" style="display: none;">
-                    <span class="pulse-dot-green"></span> 100% Operational
+                    <span id="header-sys-dot" class="pulse-dot-amber"></span> <span id="header-sys-label">Checking Status...</span>
                 </div>
-                <div class="model-badge" id="data-source-badge" title="Connecting to telemetry backend..." onclick="openBackendConfigModal()" style="cursor: pointer;">
+                <div class="model-badge" id="data-source-badge" title="Telemetry & data freshness status" style="cursor: default;">
                     <span id="data-source-dot" class="pulse-dot-amber"></span>
                     <span id="data-source-label">Checking Data Freshness...</span>
                 </div>
@@ -368,7 +368,7 @@
                             <i class="fa-solid fa-satellite"></i>
                         </div>
                         <div class="kpi-content-box">
-                            <span class="kpi-big-number" id="stat-raw-hotspots">0</span>
+                            <span class="kpi-big-number" id="stat-raw-hotspots">--</span>
                             <div class="kpi-label-line">
                                 <span class="kpi-card-label">NASA FIRMS Detections</span>
                                 <svg viewBox="0 0 36 12" class="kpi-micro-sparkline" preserveAspectRatio="none">
@@ -384,7 +384,7 @@
                             <i class="fa-solid fa-cubes"></i>
                         </div>
                         <div class="kpi-content-box">
-                            <span class="kpi-big-number" id="stat-clusters">0</span>
+                            <span class="kpi-big-number" id="stat-clusters">--</span>
                             <div class="kpi-label-line">
                                 <span class="kpi-card-label" title="Nearby hotspots are automatically grouped to make the map easier to explore. Clusters are generated using the DBSCAN algorithm.">Hotspot Clustering <i class="fa-solid fa-circle-info" style="font-size:10px; color:#94a3b8; cursor:help;"></i></span>
                                 <svg viewBox="0 0 36 12" class="kpi-micro-sparkline" preserveAspectRatio="none">
@@ -400,7 +400,7 @@
                             <i class="fa-solid fa-triangle-exclamation"></i>
                         </div>
                         <div class="kpi-content-box">
-                            <span class="kpi-big-number" id="stat-high-risk">0</span>
+                            <span class="kpi-big-number" id="stat-high-risk">--</span>
                             <div class="kpi-label-line">
                                 <span class="kpi-card-label">High Risk Anomalies</span>
                                 <svg viewBox="0 0 36 12" class="kpi-micro-sparkline" preserveAspectRatio="none">
@@ -416,7 +416,7 @@
                             <i class="fa-solid fa-industry"></i>
                         </div>
                         <div class="kpi-content-box">
-                            <span class="kpi-big-number" id="stat-facilities">0</span>
+                            <span class="kpi-big-number" id="stat-facilities">--</span>
                             <div class="kpi-label-line">
                                 <span class="kpi-card-label">OSM Industrial Sites</span>
                                 <svg viewBox="0 0 36 12" class="kpi-micro-sparkline" preserveAspectRatio="none">
@@ -589,7 +589,7 @@
                                     <p class="card-header-subtitle">Ranked by FRP intensity, NDVI & proximity</p>
                                 </div>
                             </div>
-                            <span class="alert-count-badge" id="alert-count">608 Clusters</span>
+                            <span class="alert-count-badge" id="alert-count">-- Clusters</span>
                         </div>
 
                         <div class="analyst-incidents-viewport">
@@ -1058,28 +1058,28 @@
                                         <span class="telem-subtitle">Geospatial Services</span>
                                     </div>
                                 </div>
-                                <span class="telem-badge status-all-good"><i class="fa-solid fa-check"></i> 100% HEALTH</span>
+                                <span class="telem-badge status-all-good" id="dash-system-health-badge"><i class="fa-solid fa-circle-info"></i> Checking...</span>
                             </div>
                             <div class="system-status-list">
                                 <div class="status-service-item">
                                     <div class="service-left"><span class="pulse-dot"></span><span class="service-name">NASA FIRMS API</span></div>
-                                    <span class="service-badge online">Online</span>
+                                    <span class="service-badge" id="dash-svc-firms">Checking</span>
                                 </div>
                                 <div class="status-service-item">
-                                    <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Google Earth Engine</span></div>
-                                    <span class="service-badge online">Online</span>
+                                    <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Neon PostgreSQL DB</span></div>
+                                    <span class="service-badge" id="dash-svc-db">Checking</span>
                                 </div>
                                 <div class="status-service-item">
                                     <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Planetary STAC API</span></div>
-                                    <span class="service-badge online">Online</span>
+                                    <span class="service-badge" id="dash-svc-stac">On-Demand</span>
                                 </div>
                                 <div class="status-service-item">
-                                    <div class="service-left"><span class="pulse-dot"></span><span class="service-name">ML XGBoost Classifier</span></div>
-                                    <span class="service-badge online">Online</span>
+                                    <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Inference Engine</span></div>
+                                    <span class="service-badge" id="dash-svc-ml">Checking</span>
                                 </div>
                                 <div class="status-service-item">
                                     <div class="service-left"><span class="pulse-dot"></span><span class="service-name">OSM Overpass Pipeline</span></div>
-                                    <span class="service-badge online">Online</span>
+                                    <span class="service-badge" id="dash-svc-osm">Checking</span>
                                 </div>
                             </div>
                         </div>
@@ -1158,7 +1158,7 @@
                         <div class="view-header-actions">
                             <div class="header-stat-pill">
                                 <span class="stat-pill-label">Active Queue:</span>
-                                <span class="stat-pill-val" id="investigation-queue-count">608 Clusters</span>
+                                <span class="stat-pill-val" id="investigation-queue-count">-- Clusters</span>
                             </div>
                             <div class="header-stat-pill red">
                                 <span class="stat-pill-label">High Risk:</span>
@@ -1194,7 +1194,7 @@
                             </div>
                             <div class="header-stat-pill green">
                                 <span class="stat-pill-label">Pipeline:</span>
-                                <span class="stat-pill-val"><i class="fa-solid fa-circle-check"></i> Operational</span>
+                                <span class="stat-pill-val" id="sat-pipeline-status-pill"><i class="fa-solid fa-circle-info"></i> Checking</span>
                             </div>
                         </div>
                     </section>
@@ -1518,7 +1518,7 @@
                         <div class="view-header-actions">
                             <div class="header-stat-pill purple">
                                 <span class="stat-pill-label">Model Status:</span>
-                                <span class="stat-pill-val" id="ml-view-status">Trained (Active)</span>
+                                <span class="stat-pill-val" id="ml-view-status">Checking...</span>
                             </div>
                             <button class="btn btn-primary" id="btn-trigger-ml-retrain" type="button" style="font-size: 11px; padding: 6px 12px;">
                                 <i class="fa-solid fa-rotate"></i> Retrain Model
@@ -1531,23 +1531,23 @@
                         <div class="analyst-kpi-card blue">
                             <div class="kpi-icon-square blue"><i class="fa-solid fa-bullseye"></i></div>
                             <div class="kpi-content-box">
-                                <span class="kpi-big-number" id="ml-kpi-accuracy">94.8%</span>
+                                <span class="kpi-big-number" id="ml-kpi-accuracy">--</span>
                                 <div class="kpi-label-line"><span class="kpi-card-label">Classification Accuracy</span></div>
-                                <div class="sat-sub-specs"><span>Test Set Evaluation</span></div>
+                                <div class="sat-sub-specs"><span>Evaluation Metrics</span></div>
                             </div>
                         </div>
                         <div class="analyst-kpi-card cyan">
                             <div class="kpi-icon-square cyan"><i class="fa-solid fa-scale-balanced"></i></div>
                             <div class="kpi-content-box">
-                                <span class="kpi-big-number" id="ml-kpi-f1">0.927</span>
+                                <span class="kpi-big-number" id="ml-kpi-f1">--</span>
                                 <div class="kpi-label-line"><span class="kpi-card-label">Macro F1-Score</span></div>
-                                <div class="sat-sub-specs"><span>Precision 95.2% · Recall 90.4%</span></div>
+                                <div class="sat-sub-specs"><span>Precision &amp; Recall</span></div>
                             </div>
                         </div>
                         <div class="analyst-kpi-card green">
                             <div class="kpi-icon-square green"><i class="fa-solid fa-user-check"></i></div>
                             <div class="kpi-content-box">
-                                <span class="kpi-big-number" id="ml-verified-labels-stat">43</span>
+                                <span class="kpi-big-number" id="ml-verified-labels-stat">--</span>
                                 <div class="kpi-label-line"><span class="kpi-card-label">Verified Human Labels</span></div>
                                 <div class="sat-sub-specs"><span>Continuous Feedback Queue</span></div>
                             </div>
@@ -1555,7 +1555,7 @@
                         <div class="analyst-kpi-card red">
                             <div class="kpi-icon-square red"><i class="fa-solid fa-microchip"></i></div>
                             <div class="kpi-content-box">
-                                <span class="kpi-big-number" id="ml-kpi-latency">&lt; 12ms</span>
+                                <span class="kpi-big-number" id="ml-kpi-latency">--</span>
                                 <div class="kpi-label-line"><span class="kpi-card-label">Inference Latency</span></div>
                                 <div class="sat-sub-specs"><span>Per-Cluster Prediction</span></div>
                             </div>
@@ -2532,28 +2532,28 @@
                                             <span class="telem-subtitle">5 Core Planetary Ingestion Pipelines</span>
                                         </div>
                                     </div>
-                                    <span class="telem-badge status-all-good"><i class="fa-solid fa-check"></i> 100% HEALTH</span>
+                                    <span class="telem-badge status-all-good" id="alerts-system-health-badge"><i class="fa-solid fa-circle-info"></i> Checking...</span>
                                 </div>
                                 <div class="system-status-list">
                                     <div class="status-service-item">
                                         <div class="service-left"><span class="pulse-dot"></span><span class="service-name">NASA FIRMS API</span></div>
-                                        <div class="service-right"><span class="service-meta">VIIRS 375m Sync</span><span class="service-badge online">Online</span></div>
+                                        <div class="service-right"><span class="service-meta">VIIRS &amp; MODIS</span><span class="service-badge" id="alerts-svc-firms">Checking</span></div>
                                     </div>
                                     <div class="status-service-item">
-                                        <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Google Earth Engine</span></div>
-                                        <div class="service-right"><span class="service-meta">STAC Catalog</span><span class="service-badge online">Online</span></div>
+                                        <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Neon PostgreSQL DB</span></div>
+                                        <div class="service-right"><span class="service-meta">Persistent Store</span><span class="service-badge" id="alerts-svc-db">Checking</span></div>
                                     </div>
                                     <div class="status-service-item">
                                         <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Planetary STAC API</span></div>
-                                        <div class="service-right"><span class="service-meta">Sentinel-2 L2A</span><span class="service-badge online">Online</span></div>
+                                        <div class="service-right"><span class="service-meta">Sentinel-2 / L9</span><span class="service-badge" id="alerts-svc-stac">On-Demand</span></div>
                                     </div>
                                     <div class="status-service-item">
-                                        <div class="service-left"><span class="pulse-dot"></span><span class="service-name">ML XGBoost Classifier</span></div>
-                                        <div class="service-right"><span class="service-meta">TreeSHAP ~18ms</span><span class="service-badge online">Online</span></div>
+                                        <div class="service-left"><span class="pulse-dot"></span><span class="service-name">Inference Engine</span></div>
+                                        <div class="service-right"><span class="service-meta">Risk Scoring</span><span class="service-badge" id="alerts-svc-ml">Checking</span></div>
                                     </div>
                                     <div class="status-service-item">
                                         <div class="service-left"><span class="pulse-dot"></span><span class="service-name">OSM Overpass Pipeline</span></div>
-                                        <div class="service-right"><span class="service-meta">Spatial Indexing</span><span class="service-badge online">Online</span></div>
+                                        <div class="service-right"><span class="service-meta">Spatial Indexing</span><span class="service-badge" id="alerts-svc-osm">Checking</span></div>
                                     </div>
                                 </div>
                                 <div class="service-health-footer">

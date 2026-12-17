@@ -77,6 +77,24 @@ window.getAgniBackendUrl = function() {
 };
 
 window.openBackendConfigModal = function() {
+    // Restricted strictly to explicit debug query (?debug=1) or authenticated ADMIN developer sessions
+    let isAuthorizedDebug = false;
+    try {
+        const params = new URLSearchParams(window.location.search || "");
+        if (params.get("debug") === "1" || params.get("dev") === "1") {
+            isAuthorizedDebug = true;
+        } else {
+            const rawUser = sessionStorage.getItem("current_user");
+            const user = rawUser ? JSON.parse(rawUser) : null;
+            if (user && String(user.role || "").toUpperCase() === "ADMIN" && params.get("config") === "1") {
+                isAuthorizedDebug = true;
+            }
+        }
+    } catch (_) {}
+    if (!isAuthorizedDebug) {
+        return;
+    }
+
     const modal = document.getElementById("backend-config-modal");
     if (modal) {
         const input = document.getElementById("backend-url-input");
