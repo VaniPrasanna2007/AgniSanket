@@ -94,6 +94,12 @@
                         </p>
                     </div>
 
+                    <div id="demo-auth-status" class="demo-auth-status hidden" role="status" aria-live="polite">
+                        <i id="demo-auth-status-icon" class="fa-solid fa-circle-notch fa-spin"></i>
+                        <span id="demo-auth-status-text">Connecting to server...</span>
+                    </div>
+                    <div id="login-error-alert" class="login-error-alert hidden" role="alert"></div>
+
                     <div class="demo-cards-stack">
                         <!-- 1. Analyst Demo ⭐ (Recommended & Highlighted) -->
                         <button type="button" class="demo-access-card analyst-featured" id="btn-demo-analyst" onclick="launchDemoSession('ANALYST')" title="Explore hotspots, clusters, analysis, and alerts">

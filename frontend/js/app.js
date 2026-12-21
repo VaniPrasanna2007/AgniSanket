@@ -7132,6 +7132,178 @@ function _clearAllSessionAuthStorage() {
     } catch (_) {}
 }
 
+function _isValidBackendJwt(token) {
+    if (!token || typeof token !== "string") return false;
+    const trimmed = token.trim();
+    if (!trimmed || trimmed.startsWith("demo-token-")) return false;
+    const parts = trimmed.split(".");
+    if (parts.length !== 3 || parts.some(p => !p)) return false;
+    try {
+        const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(atob(padded));
+        if (!payload || !payload.sub) return false;
+        if (payload.exp && Number(payload.exp) < Math.floor(Date.now() / 1000)) {
+            return false;
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+window._isValidBackendJwt = _isValidBackendJwt;
+
+function _setDemoAuthStatus(mode, message = "") {
+    const box = document.getElementById("demo-auth-status");
+    const icon = document.getElementById("demo-auth-status-icon");
+    const txt = document.getElementById("demo-auth-status-text");
+    const errAlert = document.getElementById("login-error-alert");
+
+    if (mode === "hidden") {
+        if (box) box.className = "demo-auth-status hidden";
+        if (errAlert) {
+            errAlert.classList.add("hidden");
+            errAlert.innerText = "";
+        }
+        return;
+    }
+    if (box) {
+        box.className = `demo-auth-status ${mode === "error" ? "error" : "connecting"}`;
+    }
+    if (icon) {
+        icon.className = mode === "error" ? "fa-solid fa-triangle-exclamation" : "fa-solid fa-circle-notch fa-spin";
+    }
+    if (txt) {
+        txt.innerText = message || (mode === "error" ? "Authentication failed." : "Connecting to server...");
+    }
+    if (errAlert) {
+        errAlert.classList.add("hidden");
+    }
+}
+
+async function postAuthWithColdStartRetry(url, payload, onStatus = null) {
+    if (!API_BASE && url.startsWith("/api/")) {
+        return {
+            ok: false,
+            status: 0,
+            errorKind: "BACKEND_UNAVAILABLE",
+            message: "Backend server URL is not configured. A live backend is required to sign in."
+        };
+    }
+
+    const attemptTimeouts = [18000, 25000, 30000];
+    const statusLabels = [
+        "Connecting to server...",
+        "Waking up backend (Render cold start)... Retrying (2/3)",
+        "Still waking backend... Final attempt (3/3)"
+    ];
+
+    for (let idx = 0; idx < attemptTimeouts.length; idx++) {
+        if (typeof onStatus === "function") {
+            onStatus("connecting", statusLabels[idx]);
+        }
+        const controller = new AbortController();
+        let didTimeout = false;
+        const markTimeout = () => {
+            didTimeout = true;
+            controller.abort();
+        };
+        const timer = setTimeout(markTimeout, attemptTimeouts[idx]);
+
+        try {
+            const res = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                signal: controller.signal
+            });
+            clearTimeout(timer);
+
+            const contentType = res.headers.get("content-type") || "";
+            let data = null;
+            if (contentType.includes("application/json")) {
+                try { data = await res.json(); } catch (_) {}
+            }
+
+            if (res.ok && data && _isValidBackendJwt(data.access_token) && data.user && data.user.role) {
+                return { ok: true, status: res.status, data };
+            }
+
+            if (res.ok && (!data || !_isValidBackendJwt(data.access_token))) {
+                return {
+                    ok: false,
+                    status: res.status,
+                    errorKind: "BACKEND_UNAVAILABLE",
+                    message: "Authentication server returned an invalid token payload. Please retry."
+                };
+            }
+
+            if (res.status === 401) {
+                return {
+                    ok: false,
+                    status: 401,
+                    errorKind: "INVALID_CREDENTIALS",
+                    message: (data && data.detail) || "Invalid credentials or unauthorized authentication attempt."
+                };
+            }
+            if (res.status === 403) {
+                return {
+                    ok: false,
+                    status: 403,
+                    errorKind: "UNAUTHORIZED",
+                    message: (data && data.detail) || "Access denied: account disabled or role mismatch."
+                };
+            }
+            if (res.status === 400 || res.status === 404) {
+                return {
+                    ok: false,
+                    status: res.status,
+                    errorKind: "BAD_REQUEST",
+                    message: (data && data.detail) || "Requested role or demo account is unavailable."
+                };
+            }
+
+            const isRetryableHttp = res.status === 429 || res.status >= 500;
+            if (!isRetryableHttp || idx === attemptTimeouts.length - 1) {
+                return {
+                    ok: false,
+                    status: res.status,
+                    errorKind: res.status === 429 ? "RATE_LIMITED" : "BACKEND_UNAVAILABLE",
+                    message: res.status === 429
+                        ? "Backend server is temporarily rate-limited (HTTP 429). Please wait a few seconds and try again."
+                        : `Backend server returned HTTP ${res.status}. Please retry once the server finishes waking up.`
+                };
+            }
+
+            const retryAfterSec = parseInt(res.headers.get("retry-after") || "0", 10);
+            const waitMs = res.status === 429 ? Math.max(2000, (retryAfterSec || 2) * 1000) : (1200 * (idx + 1));
+            await new Promise(r => setTimeout(r, waitMs));
+        } catch (err) {
+            clearTimeout(timer);
+            const isLast = idx === attemptTimeouts.length - 1;
+            if (isLast) {
+                return {
+                    ok: false,
+                    status: 0,
+                    errorKind: didTimeout || (err && err.name === "AbortError") ? "TIMEOUT" : "BACKEND_UNAVAILABLE",
+                    message: didTimeout || (err && err.name === "AbortError")
+                        ? "Connection timed out while waiting for the backend server to wake up. Please retry."
+                        : "Backend server is unreachable. A live backend connection is required to sign in."
+                };
+            }
+            await new Promise(r => setTimeout(r, 1200 * (idx + 1)));
+        }
+    }
+
+    return {
+        ok: false,
+        status: 0,
+        errorKind: "BACKEND_UNAVAILABLE",
+        message: "Unable to reach authentication server."
+    };
+}
+window.postAuthWithColdStartRetry = postAuthWithColdStartRetry;
+
 async function checkAuthSession() {
     isCheckingAuth = true;
     const initialHash = window.location.hash;
@@ -7145,57 +7317,58 @@ async function checkAuthSession() {
     }
 
     authToken = sessionStorage.getItem("auth_token") || null;
-    if (!authToken) {
+    if (!_isValidBackendJwt(authToken)) {
         _clearAllSessionAuthStorage();
         isCheckingAuth = false;
         updateAuthUI();
         return;
     }
 
-    if (authToken.startsWith("demo-token-")) {
-        // Offline client demo session only: if backend is actually reachable, require a backend-issued JWT instead of trusting storage alone
-        const savedUser = sessionStorage.getItem("current_user");
-        let parsedUser = null;
-        if (savedUser) {
-            try { parsedUser = JSON.parse(savedUser); } catch (_) {}
-        }
-        try {
-            const pingRes = await safeFetchJson(`${API_BASE}/api/health`, { timeout: 3000 });
-            if (pingRes.ok) {
-                // Backend is reachable: unverified demo-token-* must not grant dashboard access
-                _clearAllSessionAuthStorage();
-            } else {
-                currentUser = parsedUser;
-            }
-        } catch (_) {
-            currentUser = parsedUser;
-        }
-        isCheckingAuth = false;
-    } else {
+    const validateOnce = async (timeoutMs) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const res = await fetch(`${API_BASE}/api/auth/me`, {
-                headers: { "Authorization": `Bearer ${authToken}` }
+                headers: { "Authorization": `Bearer ${authToken}` },
+                signal: controller.signal
             });
+            clearTimeout(timer);
             const contentType = res.headers.get("content-type") || "";
             if (res.ok && contentType.includes("application/json")) {
-                currentUser = await res.json();
-                sessionStorage.setItem("current_user", JSON.stringify(currentUser));
-            } else if (res.status === 401 || res.status === 403) {
-                _clearAllSessionAuthStorage();
-            } else {
-                const savedUser = sessionStorage.getItem("current_user");
-                if (savedUser) {
-                    try { currentUser = JSON.parse(savedUser); } catch (e) { currentUser = null; }
-                }
+                return { ok: true, status: res.status, user: await res.json() };
             }
-        } catch (e) {
-            const savedUser = sessionStorage.getItem("current_user");
-            if (savedUser) {
-                try { currentUser = JSON.parse(savedUser); } catch (err) { currentUser = null; }
-            }
-        } finally {
-            isCheckingAuth = false;
+            return { ok: false, status: res.status };
+        } catch (err) {
+            clearTimeout(timer);
+            return { ok: false, status: 0, error: err };
         }
+    };
+
+    try {
+        let meRes = await validateOnce(15000);
+        if (!meRes.ok && (meRes.status === 0 || meRes.status >= 500)) {
+            await new Promise(r => setTimeout(r, 1200));
+            meRes = await validateOnce(25000);
+        }
+
+        if (meRes.ok && meRes.user && meRes.user.role) {
+            currentUser = meRes.user;
+            sessionStorage.setItem("current_user", JSON.stringify(currentUser));
+        } else if (meRes.status === 401 || meRes.status === 403) {
+            _clearAllSessionAuthStorage();
+            _setDemoAuthStatus("error", "Session expired or unauthorized. Please sign in again.");
+        } else {
+            // Transient network/5xx during refresh: only retain session if JWT is structurally valid & unexpired
+            const savedUser = sessionStorage.getItem("current_user");
+            if (savedUser && _isValidBackendJwt(authToken)) {
+                try { currentUser = JSON.parse(savedUser); } catch (_) { currentUser = null; }
+            }
+            if (!currentUser) {
+                _clearAllSessionAuthStorage();
+            }
+        }
+    } finally {
+        isCheckingAuth = false;
     }
 
     if (currentUser) {
@@ -7644,7 +7817,11 @@ function closeDemoAccessModal() {
 }
 window.closeDemoAccessModal = closeDemoAccessModal;
 
+let _isDemoLoginInFlight = false;
+
 async function launchDemoSession(role) {
+    if (_isDemoLoginInFlight) return false;
+
     if (!role) role = "GOVERNMENT_AUTHORITY";
     let targetRole = role.trim().toUpperCase();
     if (targetRole.includes("ADMIN")) targetRole = "ADMIN";
@@ -7653,14 +7830,10 @@ async function launchDemoSession(role) {
 
     closeDemoAccessModal();
 
-    // Ensure login inputs remain clean and pristine
     const unameInput = document.getElementById("login-username");
     const pwdInput = document.getElementById("login-password");
     if (unameInput) unameInput.value = "";
     if (pwdInput) pwdInput.value = "";
-
-    const errAlert = document.getElementById("login-error-alert");
-    if (errAlert) errAlert.classList.add("hidden");
 
     const roleNames = {
         ADMIN: "Administrator",
@@ -7669,49 +7842,29 @@ async function launchDemoSession(role) {
     };
     const displayName = roleNames[targetRole] || targetRole;
 
+    _isDemoLoginInFlight = true;
+    const demoButtons = document.querySelectorAll(".demo-access-card, .demo-role-card-opt");
+    demoButtons.forEach(btn => { btn.disabled = true; });
+    _setDemoAuthStatus("connecting", `Connecting to server for ${displayName} session...`);
+
     try {
-        let sessionToken = null;
-        let sessionUser = null;
+        const authRes = await postAuthWithColdStartRetry(
+            `${API_BASE}/api/auth/demo-login`,
+            { role: targetRole },
+            (mode, msg) => _setDemoAuthStatus(mode, msg)
+        );
 
-        // 1. Attempt live demo-login endpoint first
-        try {
-            const res = await safeFetchJson(`${API_BASE}/api/auth/demo-login`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ role: targetRole })
-            });
-            if (res.ok && res.data && res.data.access_token) {
-                sessionToken = res.data.access_token;
-                sessionUser = res.data.user;
-            }
-        } catch (fetchErr) {
-            console.warn("Live demo-login endpoint request failed, using client demo session:", fetchErr.message);
+        if (!authRes.ok) {
+            _clearAllSessionAuthStorage();
+            _setDemoAuthStatus("error", authRes.message);
+            showToast(authRes.message, "error");
+            return false;
         }
 
-        // 2. Seamless client-side demo fallback if backend is offline or static (e.g. Netlify)
-        if (!sessionToken) {
-            const demoUsernames = {
-                ADMIN: "admin",
-                ANALYST: "analyst1",
-                GOVERNMENT_AUTHORITY: "gov1"
-            };
-            const demoEmails = {
-                ADMIN: "admin@agnisanket.gov.in",
-                ANALYST: "analyst@agnisanket.gov.in",
-                GOVERNMENT_AUTHORITY: "official@ndrf.gov.in"
-            };
-            sessionToken = "demo-token-" + targetRole.toLowerCase() + "-" + Date.now();
-            sessionUser = {
-                id: targetRole === "ADMIN" ? 1 : (targetRole === "ANALYST" ? 2 : 3),
-                username: demoUsernames[targetRole] || "demo_user",
-                role: targetRole,
-                email: demoEmails[targetRole] || "demo@agnisanket.gov.in",
-                status: "ACTIVE",
-                is_active: 1
-            };
-        }
+        const sessionToken = authRes.data.access_token;
+        const sessionUser = authRes.data.user;
 
-        // Reset in-memory role state before activating new user session
+        // Reset in-memory role state before activating new verified user session
         const prevUserKey = currentUser ? `${currentUser.role}:${currentUser.username}` : null;
         const nextUserKey = sessionUser ? `${sessionUser.role}:${sessionUser.username}` : null;
         if (prevUserKey && nextUserKey && prevUserKey !== nextUserKey) {
@@ -7730,11 +7883,10 @@ async function launchDemoSession(role) {
         sessionStorage.setItem("current_user", JSON.stringify(sessionUser));
         currentUser = sessionUser;
 
-        // Clear any stale route from previous sessions
         sessionStorage.removeItem("agnisanket_target_route");
         pendingPostAuthHash = null;
+        _setDemoAuthStatus("hidden");
 
-        // Immediately switch views
         const loginPage = document.getElementById("login-page");
         const appContainer = document.getElementById("app-container");
         if (loginPage) loginPage.style.display = "none";
@@ -7743,7 +7895,6 @@ async function launchDemoSession(role) {
         activeBoomingIncident = null;
         activeBoomingRole = targetRole;
 
-        // Route to appropriate role-based dashboard
         let targetHash = "#/command-center";
         if (targetRole === "ADMIN") {
             targetHash = "#/admin/dashboard";
@@ -7755,17 +7906,17 @@ async function launchDemoSession(role) {
 
         updateAuthUI();
         renderDashboardView(targetHash);
-        showToast(`Connected to ${displayName} Demo Environment`, "success");
+        showToast(`Signed in to ${displayName} Workspace`, "success");
         return true;
     } catch (err) {
-        console.error("Demo login request error:", err);
-        const errMsg = "Demo connection error: " + err.message;
-        if (errAlert) {
-            errAlert.innerText = errMsg;
-            errAlert.classList.remove("hidden");
-        }
+        _clearAllSessionAuthStorage();
+        const errMsg = "Authentication error: " + (err && err.message ? err.message : "Unable to contact backend.");
+        _setDemoAuthStatus("error", errMsg);
         showToast(errMsg, "error");
         return false;
+    } finally {
+        _isDemoLoginInFlight = false;
+        demoButtons.forEach(btn => { btn.disabled = false; });
     }
 }
 window.launchDemoSession = launchDemoSession;
@@ -7819,23 +7970,16 @@ async function handleLoginSubmit(e) {
     }
 
     if (errAlert) errAlert.classList.add("hidden");
+    _setDemoAuthStatus("connecting", "Connecting to server...");
 
     try {
-        const res = await fetch(`${API_BASE}/api/auth/login`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ username: uname, password: pwd, role: role })
-        });
-        const contentType = res.headers.get("content-type") || "";
-        if (!contentType.includes("application/json")) {
-            if (errAlert) {
-                errAlert.innerText = "Authentication service is running in static demo mode. Please click any 'Demo Access' button to explore.";
-                errAlert.classList.remove("hidden");
-            }
-            return;
-        }
-        const data = await res.json();
-        if (res.ok) {
+        const authRes = await postAuthWithColdStartRetry(
+            `${API_BASE}/api/auth/login`,
+            { username: uname, password: pwd, role: role },
+            (mode, msg) => _setDemoAuthStatus(mode, msg)
+        );
+        if (authRes.ok) {
+            const data = authRes.data;
             const prevUserKey = currentUser ? `${currentUser.role}:${currentUser.username}` : null;
             const nextUserKey = data.user ? `${data.user.role}:${data.user.username}` : null;
             if (prevUserKey && nextUserKey && prevUserKey !== nextUserKey) {
@@ -7852,8 +7996,8 @@ async function handleLoginSubmit(e) {
             sessionStorage.setItem("token", authToken);
             sessionStorage.setItem("current_user", JSON.stringify(data.user));
             currentUser = data.user;
+            _setDemoAuthStatus("hidden");
 
-            // Route directly to respective dashboard or saved target route
             const savedRoute = sessionStorage.getItem("agnisanket_target_route");
             sessionStorage.removeItem("agnisanket_target_route");
             if (currentUser.role === "ANALYST") {
@@ -7886,12 +8030,21 @@ async function handleLoginSubmit(e) {
             }
             updateAuthUI();
         } else {
-            errAlert.innerText = data.detail || "Login failed.";
-            errAlert.classList.remove("hidden");
+            _clearAllSessionAuthStorage();
+            _setDemoAuthStatus("error", authRes.message);
+            if (errAlert) {
+                errAlert.innerText = authRes.message;
+                errAlert.classList.remove("hidden");
+            }
         }
     } catch (err) {
-        errAlert.innerText = "Connection error: " + err.message;
-        errAlert.classList.remove("hidden");
+        _clearAllSessionAuthStorage();
+        const errMsg = "Connection error: " + (err && err.message ? err.message : "Unable to reach server.");
+        _setDemoAuthStatus("error", errMsg);
+        if (errAlert) {
+            errAlert.innerText = errMsg;
+            errAlert.classList.remove("hidden");
+        }
     }
 }
 
@@ -7913,6 +8066,7 @@ async function handleLogout() {
     if (typeof closeInvestigationPanel === "function") closeInvestigationPanel(true);
     if (typeof dismissBoomingAlertModal === "function") dismissBoomingAlertModal();
     if (typeof dismissBoomingBanner === "function") dismissBoomingBanner();
+    _setDemoAuthStatus("hidden");
     window.location.hash = "#/login";
     updateAuthUI();
 }
