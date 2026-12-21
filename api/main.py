@@ -8,11 +8,11 @@ import urllib.parse
 from datetime import datetime
 from typing import Optional, List
 from fastapi import FastAPI, Depends, HTTPException, Body, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session, selectinload, defer
 from pydantic import BaseModel, Field
 
@@ -240,7 +240,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1888,9 +1888,22 @@ def health_check():
     db_info = get_database_info()
     firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
     firms_configured = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
+    db_connected = False
+    db_error = None
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1")).scalar()
+        db_connected = True
+    except Exception as exc:
+        db_error = str(exc)[:200]
+    finally:
+        db.close()
+
     return {
-        "status": "online",
+        "status": "online" if db_connected else "degraded",
         "mode": "REAL_SATELLITE_PIXEL_RASTER_ANALYSIS",
+        "database_connected": db_connected,
+        "database_error": db_error,
         "database_type": db_info["database_type"],
         "database_provider": db_info["database_provider"],
         "is_persistent_db": db_info["is_persistent"],
@@ -1904,16 +1917,23 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
     if cached_resp:
         return cached_resp
 
-    raw_count = db.query(RawHotspot).count()
-    cluster_count = genuine_clusters_query(db).count()
-    synthetic_excluded_count = count_synthetic_clusters(db)
-    high_risk_count = genuine_clusters_query(db).filter(HotspotCluster.risk_score > 70.0).count()
-    verified_count = db.query(FeedbackLog).count()
-    facility_count = db.query(IndustrialFacility).count()
-    model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
+    try:
+        raw_count = db.query(RawHotspot).count()
+        cluster_count = genuine_clusters_query(db).count()
+        synthetic_excluded_count = count_synthetic_clusters(db)
+        high_risk_count = genuine_clusters_query(db).filter(HotspotCluster.risk_score > 70.0).count()
+        verified_count = db.query(FeedbackLog).count()
+        facility_count = db.query(IndustrialFacility).count()
+        model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
 
-    latest_acq = db.query(func.max(RawHotspot.acquisition_date)).scalar()
-    latest_run = db.query(IngestionRun).filter(IngestionRun.status.in_(["SUCCESS", "NO_NEW_DATA"])).order_by(IngestionRun.completed_at.desc()).first()
+        latest_acq = db.query(func.max(RawHotspot.acquisition_date)).scalar()
+        latest_run = db.query(IngestionRun).filter(IngestionRun.status.in_(["SUCCESS", "NO_NEW_DATA"])).order_by(IngestionRun.completed_at.desc()).first()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": f"Database temporarily unavailable: {str(exc)[:180]}", "error_type": "DATABASE_UNAVAILABLE"}
+        )
+
     db_info = get_database_info()
     firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
     firms_configured = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
@@ -2108,92 +2128,104 @@ def list_clusters(
     if cached_resp:
         return cached_resp
 
-    query = genuine_clusters_query(db).options(defer(HotspotCluster.evidence_json))
+    try:
+        query = genuine_clusters_query(db).options(defer(HotspotCluster.evidence_json))
 
-    if risk_threshold > 0.0:
-        query = query.filter(HotspotCluster.risk_score >= risk_threshold)
-    if min_lat is not None:
-        query = query.filter(HotspotCluster.centroid_lat >= min_lat)
-    if max_lat is not None:
-        query = query.filter(HotspotCluster.centroid_lat <= max_lat)
-    if min_lon is not None:
-        query = query.filter(HotspotCluster.centroid_lon >= min_lon)
-    if max_lon is not None:
-        query = query.filter(HotspotCluster.centroid_lon <= max_lon)
+        if risk_threshold > 0.0:
+            query = query.filter(HotspotCluster.risk_score >= risk_threshold)
+        if min_lat is not None:
+            query = query.filter(HotspotCluster.centroid_lat >= min_lat)
+        if max_lat is not None:
+            query = query.filter(HotspotCluster.centroid_lat <= max_lat)
+        if min_lon is not None:
+            query = query.filter(HotspotCluster.centroid_lon >= min_lon)
+        if max_lon is not None:
+            query = query.filter(HotspotCluster.centroid_lon <= max_lon)
 
-    # Date filters
-    parsed_start = None
-    parsed_end = None
-    if start_date:
-        try:
-            parsed_start = datetime.fromisoformat(start_date.replace("Z", "+00:00")).replace(tzinfo=None)
-            query = query.filter(HotspotCluster.last_detected >= parsed_start)
-        except Exception:
-            pass
-    if end_date:
-        try:
-            parsed_end = datetime.fromisoformat(end_date.replace("Z", "+00:00")).replace(tzinfo=None)
-            query = query.filter(HotspotCluster.first_detected <= parsed_end)
-        except Exception:
-            pass
+        # Date filters
+        parsed_start = None
+        parsed_end = None
+        if start_date:
+            try:
+                parsed_start = datetime.fromisoformat(start_date.replace("Z", "+00:00")).replace(tzinfo=None)
+                query = query.filter(HotspotCluster.last_detected >= parsed_start)
+            except Exception:
+                pass
+        if end_date:
+            try:
+                parsed_end = datetime.fromisoformat(end_date.replace("Z", "+00:00")).replace(tzinfo=None)
+                query = query.filter(HotspotCluster.first_detected <= parsed_end)
+            except Exception:
+                pass
 
-    query = query.order_by(HotspotCluster.id.asc())
-
-    if offset is not None and offset > 0:
-        query = query.offset(offset)
-    if limit is not None and limit > 0:
-        query = query.limit(limit)
-
-    clusters = query.all()
-
-    # Pre-build display ID mapping
-    if not (limit or offset or min_lat or max_lat or min_lon or max_lon or start_date or end_date or risk_threshold > 0.0):
-        id_to_display = {c.id: idx + 1 for idx, c in enumerate(clusters)}
-    else:
+        # Stable display ID mapping must remain anchored to genuine cluster ID order
         id_to_display, _ = get_display_id_map(db)
 
-    # Efficiently load child hotspots using lightweight tuple projection to avoid ORM object graph memory overhead
-    cluster_ids = [c.id for c in clusters]
-    hotspots_by_cluster = {}
-    if cluster_ids:
-        raw_query = db.query(
-            RawHotspot.id,
-            RawHotspot.cluster_id,
-            RawHotspot.latitude,
-            RawHotspot.longitude,
-            RawHotspot.frp,
-            RawHotspot.brightness,
-            RawHotspot.confidence,
-            RawHotspot.acquisition_date,
-            RawHotspot.satellite,
-            RawHotspot.risk_score,
-            RawHotspot.risk_level
+        clusters = query.all()
+
+        # Priority ordering on serialized precision:
+        # 1. risk_score desc, 2. rounded max_frp desc, 3. latest observation desc, 4. id asc
+        def _cluster_priority_key(c):
+            r_val = round(float(c.risk_score or 0.0), 1)
+            f_val = round(float(c.max_frp or 0.0), 1)
+            obs_dt = c.last_detected or c.first_detected
+            ts_val = obs_dt.timestamp() if obs_dt else 0.0
+            return (-r_val, -f_val, -ts_val, int(c.id))
+
+        clusters.sort(key=_cluster_priority_key)
+
+        if offset is not None and offset > 0:
+            clusters = clusters[offset:]
+        if limit is not None and limit > 0:
+            clusters = clusters[:limit]
+
+        # Efficiently load child hotspots using lightweight tuple projection to avoid ORM object graph memory overhead
+        cluster_ids = [c.id for c in clusters]
+        hotspots_by_cluster = {}
+        if cluster_ids:
+            raw_query = db.query(
+                RawHotspot.id,
+                RawHotspot.cluster_id,
+                RawHotspot.latitude,
+                RawHotspot.longitude,
+                RawHotspot.frp,
+                RawHotspot.brightness,
+                RawHotspot.confidence,
+                RawHotspot.acquisition_date,
+                RawHotspot.satellite,
+                RawHotspot.risk_score,
+                RawHotspot.risk_level
+            )
+            if limit is not None or offset is not None or risk_threshold > 0.0 or min_lat is not None or max_lat is not None or min_lon is not None or max_lon is not None:
+                raw_tuples = raw_query.filter(RawHotspot.cluster_id.in_(cluster_ids)).all()
+            else:
+                raw_tuples = raw_query.filter(RawHotspot.cluster_id.isnot(None)).all()
+
+            for h_id, c_id, lat, lon, frp, br, conf, acq, sat, r_score, r_lvl in raw_tuples:
+                r_val = round(r_score, 1) if r_score is not None else 0.0
+                h_dict = {
+                    "id": h_id,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "frp": round(frp, 1) if frp is not None else 0.0,
+                    "brightness": round(br, 1) if br is not None else 0.0,
+                    "confidence": round(conf, 1) if conf is not None else 0.0,
+                    "acquisition_date": acq.isoformat() if acq else None,
+                    "satellite": sat,
+                    "risk_score": r_val,
+                    "risk_level": r_lvl or "LOW",
+                    "color": "#EF4444" if r_val > 70 else ("#F97316" if r_val > 40 else "#22C55E")
+                }
+                if c_id not in hotspots_by_cluster:
+                    hotspots_by_cluster[c_id] = []
+                hotspots_by_cluster[c_id].append(h_dict)
+
+        verified_count = db.query(FeedbackLog).count()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": f"Database temporarily unavailable: {str(exc)[:180]}", "error_type": "DATABASE_UNAVAILABLE"}
         )
-        if limit is not None or offset is not None or risk_threshold > 0.0 or min_lat is not None or max_lat is not None or min_lon is not None or max_lon is not None:
-            raw_tuples = raw_query.filter(RawHotspot.cluster_id.in_(cluster_ids)).all()
-        else:
-            raw_tuples = raw_query.filter(RawHotspot.cluster_id.isnot(None)).all()
-
-        for h_id, c_id, lat, lon, frp, br, conf, acq, sat, r_score, r_lvl in raw_tuples:
-            r_val = round(r_score, 1) if r_score is not None else 0.0
-            h_dict = {
-                "id": h_id,
-                "latitude": lat,
-                "longitude": lon,
-                "frp": round(frp, 1) if frp is not None else 0.0,
-                "brightness": round(br, 1) if br is not None else 0.0,
-                "confidence": round(conf, 1) if conf is not None else 0.0,
-                "acquisition_date": acq.isoformat() if acq else None,
-                "satellite": sat,
-                "risk_score": r_val,
-                "risk_level": r_lvl or "LOW",
-                "color": "#EF4444" if r_val > 70 else ("#F97316" if r_val > 40 else "#22C55E")
-            }
-            if c_id not in hotspots_by_cluster:
-                hotspots_by_cluster[c_id] = []
-            hotspots_by_cluster[c_id].append(h_dict)
-
-    verified_count = db.query(FeedbackLog).count()
     active_model_trained = os.path.exists("model/artifacts/rf_model.pkl") and verified_count >= 5
     active_ml_status = "ML_MODEL_TRAINED" if active_model_trained else f"UNINITIALIZED_RULES_ONLY (Verified samples: {verified_count})"
 

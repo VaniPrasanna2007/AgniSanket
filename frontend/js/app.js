@@ -1,7 +1,13 @@
 let map;
 let hotspotLayerGroup;
+let rawHotspotLayerGroup;
+let _rawDotCanvasRenderer = null;
 let facilityLayerGroup;
 let highlightLayerGroup;
+let _lastMapMarkerSignature = null;
+let _preparedSidebarItems = [];
+let _sidebarRenderedCount = 0;
+let _currentSidebarRiskVal = "all";
 let selectedClusterId = null;
 let selectedCluster = null;
 let clusterMap = {};
@@ -24,6 +30,44 @@ function isClusterHighRisk(cluster) {
     return Number.isFinite(score) && score > 70.0;
 }
 window.isClusterHighRisk = isClusterHighRisk;
+
+function formatFacilityDisplayName(rawName) {
+    const s = String(rawName || "").trim();
+    if (!s || s.toUpperCase().startsWith("NO_NEARBY") || s.toUpperCase() === "NONE" || s.toUpperCase() === "UNKNOWN") {
+        return "No Nearby Facility";
+    }
+    return s;
+}
+window.formatFacilityDisplayName = formatFacilityDisplayName;
+
+function _getObservationTimestampMs(cluster) {
+    if (!cluster) return 0;
+    const raw = cluster.last_detected || cluster.first_detected || cluster.observation_datetime || cluster.created_at;
+    if (!raw) return 0;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : 0;
+}
+
+// Numeric priority comparator:
+// 1. Highest calculated risk_score, 2. Highest peak FRP, 3. Most recent observation, 4. Stable cluster ID asc
+function compareClustersByPriority(a, b) {
+    const rA = Number(a?.risk_score ?? a?.risk ?? 0) || 0;
+    const rB = Number(b?.risk_score ?? b?.risk ?? 0) || 0;
+    if (rB !== rA) return rB - rA;
+
+    const fA = Number(a?.max_frp ?? a?.peak_frp ?? a?.frp ?? 0) || 0;
+    const fB = Number(b?.max_frp ?? b?.peak_frp ?? b?.frp ?? 0) || 0;
+    if (fB !== fA) return fB - fA;
+
+    const tA = _getObservationTimestampMs(a);
+    const tB = _getObservationTimestampMs(b);
+    if (tB !== tA) return tB - tA;
+
+    const idA = Number(a?.id ?? a?.display_id ?? 0) || 0;
+    const idB = Number(b?.id ?? b?.display_id ?? 0) || 0;
+    return idA - idB;
+}
+window.compareClustersByPriority = compareClustersByPriority;
 
 // Analyst Search & Filter State
 let analystClusterSearchQuery = "";
@@ -308,17 +352,24 @@ window._agniFreshness = {
     usingCache: false,
     cacheSource: null,
     lastApiRefreshAt: null,
+    lastSuccessfulSyncAt: null,
+    lastSyncError: null,
     latestSatelliteObservation: null,
     lastSuccessfulIngestion: null,
+    lastIngestionStatus: null,
     dataFreshness: "UNKNOWN",
     observationAgeHours: null,
     backgroundScanEnabled: false,
     databaseProvider: null,
     isPersistentDb: null,
+    dbUnavailable: false,
     firmsKeyConfigured: null,
     mlModelStatus: null,
+    authError: false,
     statsLoaded: false,
-    statsFailed: false
+    statsFailed: false,
+    hotspotsLoaded: false,
+    hotspotsFailed: false
 };
 
 function updateSystemHealthBadges() {
@@ -335,7 +386,17 @@ function updateSystemHealthBadges() {
     let badgeBg = "rgba(245, 158, 11, 0.14)";
     let badgeColor = "#fbbf24";
 
-    if (f.apiConnected && !f.usingCache) {
+    if (f.authError) {
+        text = "Auth Required";
+        dotCls = "pulse-dot-red";
+        badgeBg = "rgba(239, 68, 68, 0.14)";
+        badgeColor = "#f87171";
+    } else if (f.dbUnavailable) {
+        text = "DB Unavailable";
+        dotCls = "pulse-dot-red";
+        badgeBg = "rgba(239, 68, 68, 0.14)";
+        badgeColor = "#f87171";
+    } else if (f.apiConnected && !f.usingCache) {
         if (f.isPersistentDb === false) {
             text = "Degraded (Ephemeral DB)";
         } else if (f.dataFreshness === "LIVE") {
@@ -345,7 +406,7 @@ function updateSystemHealthBadges() {
             badgeColor = "#34d399";
         } else if (f.dataFreshness === "HISTORICAL_STALE") {
             text = "Historical Data";
-        } else if (f.statsFailed) {
+        } else if (f.statsFailed && !f.hotspotsLoaded) {
             text = "Degraded (Stats Unavailable)";
         } else {
             text = "Operational";
@@ -354,8 +415,8 @@ function updateSystemHealthBadges() {
             badgeColor = "#34d399";
         }
     } else if (f.usingCache) {
-        text = "Cached Data";
-    } else if (f.statsFailed) {
+        text = f.cacheSource === "static-fallback" ? "Fallback Data" : "Cached Data";
+    } else if (f.statsFailed || f.hotspotsFailed) {
         text = "Offline";
         dotCls = "pulse-dot-red";
         badgeBg = "rgba(239, 68, 68, 0.14)";
@@ -393,22 +454,30 @@ function updateSystemHealthBadges() {
         }
     };
 
-    const firmsTxt = !f.apiConnected ? (f.usingCache ? "Cached" : "Offline") : (f.firmsKeyConfigured ? "Online" : "Unconfigured");
-    const dbTxt = !f.apiConnected ? (f.usingCache ? "Cached" : "Offline") : (f.isPersistentDb ? "Neon PG" : (f.databaseProvider || "Checking"));
+    const firmsTxt = !f.apiConnected
+        ? (f.usingCache ? "Cached" : "Offline")
+        : (f.firmsKeyConfigured === false
+            ? "Unconfigured"
+            : (f.lastIngestionStatus === "FAILED" ? "Ingestion Issue" : "Online"));
+    const dbTxt = f.dbUnavailable
+        ? "Unavailable"
+        : (!f.apiConnected
+            ? (f.usingCache ? "Cached" : "Offline")
+            : (f.isPersistentDb ? "Neon PG" : (f.databaseProvider || "Checking")));
     const mlTxt = !f.mlModelStatus ? (f.apiConnected ? "Checking" : "Cached") : (f.mlModelStatus.includes("TRAINED") ? "Trained ML" : "Rules Mode");
-    const osmTxt = f.apiConnected ? "Online" : (f.usingCache ? "Cached" : "Offline");
+    const osmTxt = f.apiConnected && !f.dbUnavailable ? "Online" : (f.usingCache ? "Cached" : "Offline");
     const stacTxt = f.apiConnected ? "On-Demand" : "Offline";
 
-    setSvc("dash-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true);
-    setSvc("alerts-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true);
-    setSvc("dash-svc-db", dbTxt, f.apiConnected && f.isPersistentDb === true);
-    setSvc("alerts-svc-db", dbTxt, f.apiConnected && f.isPersistentDb === true);
+    setSvc("dash-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true && f.lastIngestionStatus !== "FAILED");
+    setSvc("alerts-svc-firms", firmsTxt, f.apiConnected && f.firmsKeyConfigured === true && f.lastIngestionStatus !== "FAILED");
+    setSvc("dash-svc-db", dbTxt, f.apiConnected && !f.dbUnavailable && f.isPersistentDb === true);
+    setSvc("alerts-svc-db", dbTxt, f.apiConnected && !f.dbUnavailable && f.isPersistentDb === true);
     setSvc("dash-svc-stac", stacTxt, f.apiConnected);
     setSvc("alerts-svc-stac", stacTxt, f.apiConnected);
     setSvc("dash-svc-ml", mlTxt, Boolean(f.mlModelStatus && f.mlModelStatus.includes("TRAINED")));
     setSvc("alerts-svc-ml", mlTxt, Boolean(f.mlModelStatus && f.mlModelStatus.includes("TRAINED")));
-    setSvc("dash-svc-osm", osmTxt, f.apiConnected);
-    setSvc("alerts-svc-osm", osmTxt, f.apiConnected);
+    setSvc("dash-svc-osm", osmTxt, f.apiConnected && !f.dbUnavailable);
+    setSvc("alerts-svc-osm", osmTxt, f.apiConnected && !f.dbUnavailable);
 }
 window.updateSystemHealthBadges = updateSystemHealthBadges;
 
@@ -428,7 +497,10 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
     if (meta.cacheSource !== undefined) fState.cacheSource = meta.cacheSource;
     else if (isLiveApiConnected) fState.cacheSource = null;
     if (isLiveApiConnected && !fState.usingCache) {
-        fState.lastApiRefreshAt = new Date().toISOString();
+        const nowIso = new Date().toISOString();
+        fState.lastApiRefreshAt = nowIso;
+        fState.lastSuccessfulSyncAt = nowIso;
+        fState.lastSyncError = null;
     }
 
     const badge = document.getElementById("data-source-badge");
@@ -439,7 +511,15 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
         const obsShort = obsTs ? String(obsTs).slice(0, 10) : null;
         const isFreshLive = isLiveApiConnected && !fState.usingCache && fState.dataFreshness === "LIVE";
 
-        if (isFreshLive) {
+        if (fState.authError) {
+            badge.className = "model-badge cached-mode";
+            if (dot) dot.className = "pulse-dot-red";
+            label.innerText = "Authentication Required";
+        } else if (fState.dbUnavailable) {
+            badge.className = "model-badge cached-mode";
+            if (dot) dot.className = "pulse-dot-red";
+            label.innerText = "API Connected (DB Unavailable)";
+        } else if (isFreshLive) {
             badge.className = "model-badge live-connected";
             if (dot) dot.className = "pulse-dot-green";
             label.innerText = "Live Satellite Data";
@@ -455,19 +535,24 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
             }
         } else {
             badge.className = "model-badge cached-mode";
-            if (dot) dot.className = "pulse-dot-amber";
-            label.innerText = (fState.cacheSource === "IndexedDB" || fState.cacheSource === "localStorage")
-                ? `Cached Data (${fState.cacheSource}${obsShort ? ` · Obs: ${obsShort}` : ""})`
-                : "Offline / Fallback Data (API Unavailable)";
+            if (dot) dot.className = fState.usingCache ? "pulse-dot-amber" : "pulse-dot-red";
+            if (fState.cacheSource === "IndexedDB" || fState.cacheSource === "localStorage") {
+                label.innerText = `Cached Data (${fState.cacheSource}${obsShort ? ` · Obs: ${obsShort}` : ""})`;
+            } else if (fState.cacheSource === "static-fallback") {
+                label.innerText = "Fallback Data (API Unavailable)";
+            } else {
+                label.innerText = "Offline (API Unavailable)";
+            }
         }
 
         const ageTxt = fState.observationAgeHours != null ? `${Math.round(fState.observationAgeHours)}h ago` : "Unknown";
+        const syncTxt = fState.lastSuccessfulSyncAt ? _formatFreshnessTs(fState.lastSuccessfulSyncAt) : "Not synced yet";
         badge.title = [
             `Source: ${fState.usingCache ? (fState.cacheSource || 'Cached Fallback') : (API_BASE || 'Local API')}`,
             `Freshness: ${fState.dataFreshness}`,
             `Latest Satellite Obs: ${_formatFreshnessTs(obsTs)} (${ageTxt})`,
             `Last Successful Ingestion: ${fState.lastSuccessfulIngestion ? _formatFreshnessTs(fState.lastSuccessfulIngestion) : 'Not recorded in current DB'}`,
-            `Last API Refresh: ${_formatFreshnessTs(fState.lastApiRefreshAt)}`
+            `Last Successful Sync: ${syncTxt}`
         ].join(" | ");
     }
 
@@ -475,18 +560,24 @@ function updateDataSourceBanner(isLive, endpoint = "", meta = {}) {
 
     const syncBadge = document.getElementById("auto-sync-badge");
     if (syncBadge) {
+        const syncShort = fState.lastSuccessfulSyncAt
+            ? ` · Sync ${fState.lastSuccessfulSyncAt.slice(11, 16)} UTC`
+            : "";
         if (fState.backgroundScanEnabled) {
-            syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server Auto-Sync: 3m`;
-            syncBadge.title = "Background NASA FIRMS auto-ingestion enabled on server.";
+            syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server Auto-Sync: 3m${escapeHtml(syncShort)}`;
+            syncBadge.title = `Background NASA FIRMS auto-ingestion enabled on server. Last sync: ${_formatFreshnessTs(fState.lastSuccessfulSyncAt)}`;
         } else {
-            syncBadge.innerHTML = `<i class="fa-solid fa-satellite"></i> On-Demand Scan`;
-            syncBadge.title = "Periodic heavy scan is off on free web tier; admins trigger live NASA FIRMS scan via /api/scan.";
+            syncBadge.innerHTML = `<i class="fa-solid fa-satellite"></i> On-Demand Scan${escapeHtml(syncShort)}`;
+            syncBadge.title = `Periodic heavy scan is off on free web tier; admins trigger live NASA FIRMS scan via /api/scan. Last sync: ${_formatFreshnessTs(fState.lastSuccessfulSyncAt)}`;
         }
     }
 }
 
-function getAuthHeaders() {
-    return authToken ? { "Authorization": `Bearer ${authToken}`, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+function getAuthHeaders(includeJsonContentType = true) {
+    if (includeJsonContentType) {
+        return authToken ? { "Authorization": `Bearer ${authToken}`, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+    }
+    return authToken ? { "Authorization": `Bearer ${authToken}` } : {};
 }
 
 const _inFlightRequests = new Map();
@@ -945,6 +1036,9 @@ async function safeFetchJson(url, options = {}) {
 
 async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
     const isGetMethod = !options.method || options.method.toUpperCase() === "GET";
+    const isCoreEndpoint = options.isCore !== undefined
+        ? Boolean(options.isCore)
+        : (apiUrl.includes("/api/stats") || (apiUrl.includes("/api/hotspots") && !apiUrl.includes("/investigation")));
     const requestKey = isGetMethod ? `agnisanket_req_${apiUrl}` : null;
 
     if (requestKey && _inFlightRequests.has(requestKey)) {
@@ -952,9 +1046,8 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
     }
 
     const fetchPromise = (async () => {
-        // If no backend URL configured and apiUrl is relative /api/..., skip straight to fallback
         if (!API_BASE && apiUrl.startsWith("/api/")) {
-            updateDataSourceBanner(false);
+            if (isCoreEndpoint) updateDataSourceBanner(false);
             if (fallbackPath) {
                 try {
                     const fbRes = await fetch(fallbackPath);
@@ -969,38 +1062,73 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
         const attemptFetch = async (timeoutMs) => {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-            const fetchOpts = { ...options, signal: options.signal || controller.signal };
+            const cleanHeaders = Object.assign({}, options.headers || {});
+            if (isGetMethod && !options.body) {
+                delete cleanHeaders["Content-Type"];
+                delete cleanHeaders["content-type"];
+            }
+            const fetchOpts = { ...options, headers: cleanHeaders, signal: options.signal || controller.signal };
             delete fetchOpts.timeout;
             delete fetchOpts.noRetry;
+            delete fetchOpts.isCore;
+            delete fetchOpts.isOptional;
+            delete fetchOpts.subsystem;
             try {
                 const res = await fetch(apiUrl, fetchOpts);
                 clearTimeout(timeoutId);
                 const contentType = res.headers.get("content-type") || "";
+                const retryAfterSec = parseInt(res.headers.get("retry-after") || "0", 10);
                 if (res.ok && contentType.includes("application/json")) {
                     const data = await res.json();
-                    return { ok: true, data };
+                    return { ok: true, status: res.status, data };
                 }
-                return { ok: false, status: res.status };
+                let errPayload = null;
+                if (contentType.includes("application/json")) {
+                    try { errPayload = await res.json(); } catch (_) {}
+                }
+                return { ok: false, status: res.status, errPayload, retryAfterSec };
             } catch (err) {
                 clearTimeout(timeoutId);
-                return { ok: false, status: 0, error: err };
+                return { ok: false, status: 0, error: err, retryAfterSec: 0 };
             }
         };
 
-        let result = await attemptFetch(options.timeout || 15000);
-        // Handle Render Free cold wakeup / transient 5xx cleanly with 1 automatic extended retry
-        if (!result.ok && !options.noRetry && isGetMethod && (!result.status || result.status >= 500)) {
-            const lbl = document.getElementById("data-source-label");
-            if (lbl && !window._agniFreshness?.usingCache) {
-                lbl.innerText = "Waking Backend (Retrying...)";
+        const retryTimeouts = [options.timeout || 15000, 25000, 35000];
+        let result = await attemptFetch(retryTimeouts[0]);
+
+        // Retry only on cold-start/network/429/5xx, never on 401/403/404
+        for (let attempt = 1; attempt < retryTimeouts.length; attempt++) {
+            const isAuthFailure = result.status === 401 || result.status === 403;
+            const isClientNotFound = result.status === 400 || result.status === 404;
+            if (result.ok || options.noRetry || !isGetMethod || isAuthFailure || isClientNotFound) {
+                break;
             }
-            await new Promise(r => setTimeout(r, 1200));
-            result = await attemptFetch(25000);
+            const lbl = document.getElementById("data-source-label");
+            if (isCoreEndpoint && lbl && !window._agniFreshness?.usingCache && !isLiveApiConnected) {
+                lbl.innerText = result.status === 429 ? "Rate Limited (Backing Off...)" : "Waking Backend (Retrying...)";
+            }
+            const baseWait = result.status === 429
+                ? Math.max(2000, (result.retryAfterSec || 3) * 1000)
+                : (1200 * attempt);
+            const jitter = Math.floor(Math.random() * 450);
+            await new Promise(r => setTimeout(r, baseWait + jitter));
+            result = await attemptFetch(retryTimeouts[attempt]);
         }
 
         if (result.ok) {
-            if (window._agniFreshness) window._agniFreshness.statsFailed = false;
-            updateDataSourceBanner(true, apiUrl);
+            if (window._agniFreshness) {
+                window._agniFreshness.authError = false;
+                if (isCoreEndpoint) {
+                    window._agniFreshness.dbUnavailable = false;
+                    if (apiUrl.includes("/api/stats")) window._agniFreshness.statsFailed = false;
+                    if (apiUrl.includes("/api/hotspots")) window._agniFreshness.hotspotsFailed = false;
+                }
+            }
+            if (isCoreEndpoint) {
+                updateDataSourceBanner(true, apiUrl, { usingCache: false, cacheSource: null });
+            } else if (window._agniFreshness && window._agniFreshness.apiConnected) {
+                window._agniFreshness.lastSuccessfulSyncAt = new Date().toISOString();
+            }
             const data = result.data;
             if (isGetMethod) {
                 if (apiUrl.includes("/api/stats")) setCachedApiData("agnisanket_cache_stats", data);
@@ -1008,9 +1136,64 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
             }
             return data;
         }
+
         console.warn(`[AgniSanket] Live API request failed for ${apiUrl}:`, result.error ? result.error.message : `HTTP ${result.status}`);
 
-        updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: "static-fallback" });
+        // Handle 401/403 Auth Failures without mislabeling backend as offline
+        if (result.status === 401 || result.status === 403) {
+            if (window._agniFreshness && isCoreEndpoint) {
+                window._agniFreshness.authError = true;
+                window._agniFreshness.lastSyncError = `HTTP ${result.status} Authentication Failure`;
+                updateDataSourceBanner(false, apiUrl, { usingCache: Boolean(window._agniFreshness.usingCache), cacheSource: window._agniFreshness.cacheSource });
+            }
+            return null;
+        }
+
+        // Handle DB connectivity failure reported cleanly by backend 503
+        if (result.status === 503 && result.errPayload && result.errPayload.error_type === "DATABASE_UNAVAILABLE") {
+            if (window._agniFreshness && isCoreEndpoint) {
+                window._agniFreshness.dbUnavailable = true;
+                window._agniFreshness.lastSyncError = result.errPayload.detail || "Database Unavailable";
+                updateDataSourceBanner(true, apiUrl, { usingCache: Boolean(window._agniFreshness.usingCache), cacheSource: window._agniFreshness.cacheSource });
+            }
+            return null;
+        }
+
+        // Non-core / optional endpoint failure must NEVER poison global live connection state
+        if (!isCoreEndpoint || options.isOptional) {
+            if (fallbackPath) {
+                try {
+                    const fbRes = await fetch(fallbackPath);
+                    const fbType = fbRes.headers.get("content-type") || "";
+                    if (fbRes.ok && (!fbType || fbType.includes("application/json") || fbType.includes("text/plain"))) {
+                        return await fbRes.json();
+                    }
+                } catch (fbErr) {
+                    console.warn(`[AgniSanket] Optional fallback failed for ${fallbackPath}:`, fbErr.message);
+                }
+            }
+            return null;
+        }
+
+        // Core endpoint failure: preserve existing live dataset if already hydrated, otherwise keep IndexedDB cacheSource intact
+        if (window._agniFreshness) {
+            if (apiUrl.includes("/api/stats")) window._agniFreshness.statsFailed = true;
+            if (apiUrl.includes("/api/hotspots")) window._agniFreshness.hotspotsFailed = true;
+            window._agniFreshness.lastSyncError = result.error ? result.error.message : `HTTP ${result.status}`;
+        }
+
+        const alreadyHasLive = Boolean(_statsHasLiveLoaded || _hotspotsHasLiveLoaded);
+        if (alreadyHasLive) {
+            updateSystemHealthBadges();
+            return null;
+        }
+
+        const existingCacheSrc = window._agniFreshness ? window._agniFreshness.cacheSource : null;
+        if (existingCacheSrc === "IndexedDB" || existingCacheSrc === "localStorage") {
+            updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: existingCacheSrc });
+            return null;
+        }
+
         if (fallbackPath) {
             try {
                 const fbRes = await fetch(fallbackPath);
@@ -1024,6 +1207,7 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
                 console.warn(`[AgniSanket] Fallback request failed for ${fallbackPath}:`, fbErr.message);
             }
         }
+        updateDataSourceBanner(false, apiUrl, { usingCache: false, cacheSource: null });
         return null;
     })();
 
@@ -1242,8 +1426,11 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("layer-hotspots")?.addEventListener("change", (e) => {
         if (e.target.checked) {
             if (map && hotspotLayerGroup) map.addLayer(hotspotLayerGroup);
+            if (map && rawHotspotLayerGroup) map.addLayer(rawHotspotLayerGroup);
+            if (typeof _renderVisibleRawHotspotDots === "function") _renderVisibleRawHotspotDots();
         } else {
             if (map && hotspotLayerGroup) map.removeLayer(hotspotLayerGroup);
+            if (map && rawHotspotLayerGroup) map.removeLayer(rawHotspotLayerGroup);
         }
         if (is3DMode) {
             update3DHotspotsVisibility(e.target.checked);
@@ -1412,11 +1599,12 @@ document.addEventListener("DOMContentLoaded", () => {
     // Initialize investigation and 3D viewer listeners
     initInvestigationEventListeners();
 
-    // Automatically trigger 3-minute NASA FIRMS pipeline scan & dashboard refresh
+    // Automatically trigger 3-minute NASA FIRMS pipeline scan (Admin) / stats check
     setInterval(triggerAutoScan, 180000); // 3 minutes = 180,000 ms
 
-    // Poll dashboard stats & clusters every 15 seconds to capture backend background updates seamlessly
-    setInterval(pollUpdates, 15000);
+    // Poll lightweight /api/stats every 60 seconds when tab is visible & authenticated;
+    // hotspots reload automatically only when stats detect new observations or haven't loaded live yet.
+    setInterval(pollUpdates, 60000);
 });
 
 // Standardized India operational surveillance monitoring bounding box
@@ -1473,6 +1661,13 @@ function initMap() {
     map.getPane('highlightPane').style.zIndex = '700';
 
     highlightLayerGroup = L.layerGroup({ pane: 'highlightPane' }).addTo(map);
+    _rawDotCanvasRenderer = L.canvas({ pane: 'thermalHotspotPane', padding: 0.5 });
+    rawHotspotLayerGroup = L.layerGroup({ pane: 'thermalHotspotPane' }).addTo(map);
+    map.on('zoomend moveend', () => {
+        if (typeof _renderVisibleRawHotspotDots === 'function') {
+            _renderVisibleRawHotspotDots();
+        }
+    });
 
     // Initialise hotspotLayerGroup with Leaflet.markercluster (or fallback to layerGroup)
     if (typeof L.markerClusterGroup === 'function') {
@@ -3752,8 +3947,13 @@ function showExecutiveReportBriefing() {
 }
 
 async function pollUpdates() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!currentUser) return;
+
     await loadDashboardStats(true);
-    await loadHotspotClusters(true);
+    if (!_hotspotsHasLiveLoaded && !_isHotspotFetchInFlight) {
+        await loadHotspotClusters(true);
+    }
     if (currentDashboardView === "government" || (currentUser && currentUser.role === "GOVERNMENT_AUTHORITY")) {
         await loadGovernmentDashboard(false);
     }
@@ -3780,6 +3980,7 @@ function applyDashboardStatsData(data, options = {}) {
     if (window._agniFreshness) {
         if (data.latest_satellite_observation !== undefined) window._agniFreshness.latestSatelliteObservation = data.latest_satellite_observation;
         if (data.last_successful_ingestion !== undefined) window._agniFreshness.lastSuccessfulIngestion = data.last_successful_ingestion;
+        if (data.last_ingestion_status !== undefined) window._agniFreshness.lastIngestionStatus = data.last_ingestion_status;
         if (data.observation_age_hours !== undefined) window._agniFreshness.observationAgeHours = data.observation_age_hours;
         if (!isFromCache && data.data_freshness !== undefined) window._agniFreshness.dataFreshness = data.data_freshness;
         if (data.background_scan_enabled !== undefined) window._agniFreshness.backgroundScanEnabled = Boolean(data.background_scan_enabled);
@@ -3788,7 +3989,12 @@ function applyDashboardStatsData(data, options = {}) {
         if (data.firms_key_configured !== undefined) window._agniFreshness.firmsKeyConfigured = Boolean(data.firms_key_configured);
         if (data.ml_model_status !== undefined) window._agniFreshness.mlModelStatus = data.ml_model_status;
         window._agniFreshness.statsLoaded = !isFromCache;
-        if (!isFromCache) window._agniFreshness.statsFailed = false;
+        if (!isFromCache) {
+            window._agniFreshness.statsFailed = false;
+            window._agniFreshness.dbUnavailable = false;
+            window._agniFreshness.usingCache = false;
+            window._agniFreshness.cacheSource = null;
+        }
         updateDataSourceBanner(isLiveApiConnected);
     }
 
@@ -3837,15 +4043,15 @@ async function loadDashboardStats(silent = false) {
         }
     }
     try {
-        const fallback = hasCachedStats ? null : "data/stats.json";
-        const data = await fetchWithFallback(`${API_BASE}/api/stats`, fallback);
-        if (data && isLiveApiConnected) {
+        const fallback = (hasCachedStats || _statsHasLiveLoaded) ? null : "data/stats.json";
+        const data = await fetchWithFallback(`${API_BASE}/api/stats`, fallback, { isCore: true });
+        if (data && isLiveApiConnected && !window._agniFreshness?.usingCache) {
             _statsHasLiveLoaded = true;
             applyDashboardStatsData(data, { fromCache: false });
-        } else if (data && !hasCachedStats) {
+        } else if (data && !hasCachedStats && !_statsHasLiveLoaded) {
             // Static fallback when offline and no prior user cache exists
             applyDashboardStatsData(data, { fromCache: true });
-        } else if (!hasCachedStats) {
+        } else if (!hasCachedStats && !_statsHasLiveLoaded) {
             if (window._agniFreshness) {
                 window._agniFreshness.statsFailed = true;
                 updateDataSourceBanner(false, "", { usingCache: Boolean(allClusters && allClusters.length > 0), cacheSource: window._agniFreshness.cacheSource });
@@ -3898,7 +4104,8 @@ function getFilteredAnalystClusters() {
             ? Number(c.dist_to_nearest_industry_km)
             : (c.industrial_distance !== null && c.industrial_distance !== undefined ? Number(c.industrial_distance) : null);
         const indName = (c.nearest_industry_name || c.industrial_site || "").toLowerCase();
-        const isNearInd = (d !== null && d <= 5.0) || (indName && !indName.includes("unzoned") && !indName.includes("regional"));
+        const hasNamedFacility = Boolean(indName && !indName.startsWith("no_nearby") && !indName.includes("unzoned") && !indName.includes("regional") && indName !== "none" && indName !== "unknown");
+        const isNearInd = (d !== null && d <= 5.0) || hasNamedFacility;
         if (facilityFilter === "industrial" && !isNearInd) return false;
         if (facilityFilter === "unzoned" && isNearInd) return false;
 
@@ -3939,7 +4146,7 @@ function getFilteredAnalystClusters() {
         }
 
         return true;
-    });
+    }).sort(compareClustersByPriority);
 }
 window.getFilteredAnalystClusters = getFilteredAnalystClusters;
 
@@ -4142,6 +4349,105 @@ function _buildClusterCardEl(c, displayNum, cLat, cLon, maxHotspotRisk, maxRiskC
     return card;
 }
 
+function _appendSidebarCardsBatch(incidentList, batchSize = 60) {
+    if (!incidentList || !_preparedSidebarItems || _sidebarRenderedCount >= _preparedSidebarItems.length) return;
+    const oldMore = incidentList.querySelector("#incident-list-load-more");
+    if (oldMore) oldMore.remove();
+
+    const end = Math.min(_sidebarRenderedCount + batchSize, _preparedSidebarItems.length);
+    const frag = document.createDocumentFragment();
+    for (let i = _sidebarRenderedCount; i < end; i++) {
+        const it = _preparedSidebarItems[i];
+        const card = _buildClusterCardEl(
+            it.c, it.displayNum, it.cLat, it.cLon,
+            it.clusterRisk, it.clusterRiskClass, it.clusterTierLabel,
+            it.siteFormatted, it.distFormatted
+        );
+        clusterCards[it.c.id] = card;
+        frag.appendChild(card);
+    }
+    incidentList.appendChild(frag);
+    _sidebarRenderedCount = end;
+
+    const remaining = _preparedSidebarItems.length - _sidebarRenderedCount;
+    if (remaining > 0) {
+        const moreBtn = document.createElement("button");
+        moreBtn.id = "incident-list-load-more";
+        moreBtn.type = "button";
+        moreBtn.className = "btn btn-secondary btn-sm";
+        moreBtn.style.cssText = "width:100%; margin-top:4px; font-size:11px; opacity:0.9;";
+        moreBtn.innerText = `Load More (${remaining} remaining · Showing ${_sidebarRenderedCount}/${_preparedSidebarItems.length})`;
+        moreBtn.addEventListener("click", () => _appendSidebarCardsBatch(incidentList, 60));
+        incidentList.appendChild(moreBtn);
+    }
+}
+
+function _renderVisibleRawHotspotDots() {
+    if (!map || !rawHotspotLayerGroup) return;
+    const layerChk = document.getElementById("layer-hotspots");
+    if (layerChk && !layerChk.checked) {
+        rawHotspotLayerGroup.clearLayers();
+        return;
+    }
+
+    const zoom = typeof map.getZoom === "function" ? map.getZoom() : 5;
+    const hasSelection = Boolean(selectedClusterId);
+    if (zoom < 9 && !hasSelection) {
+        rawHotspotLayerGroup.clearLayers();
+        return;
+    }
+
+    const bounds = typeof map.getBounds === "function" ? map.getBounds().pad(0.15) : null;
+    const riskVal = _currentSidebarRiskVal || "all";
+    rawHotspotLayerGroup.clearLayers();
+
+    const MAX_RAW_DOTS = 600;
+    let rendered = 0;
+    const sourceItems = _preparedSidebarItems || [];
+
+    for (let idx = 0; idx < sourceItems.length && rendered < MAX_RAW_DOTS; idx++) {
+        const item = sourceItems[idx];
+        const isSelectedCluster = hasSelection && String(item.c.id) === String(selectedClusterId);
+        if (zoom < 9 && !isSelectedCluster) continue;
+        if (bounds && !isSelectedCluster && !bounds.contains([item.cLat, item.cLon])) continue;
+
+        const list = item.constituentHotspots;
+        for (let i = 0; i < list.length && rendered < MAX_RAW_DOTS; i++) {
+            const h = list[i];
+            const hLat = Number(h.latitude ?? h.lat);
+            const hLon = Number(h.longitude ?? h.lon);
+            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) continue;
+
+            const hScore = h.risk_score !== undefined && h.risk_score !== null ? Number(h.risk_score) : 0;
+            if (riskVal === "high" && !(hScore > 70)) continue;
+            if (riskVal === "med" && !(hScore > 40 && hScore <= 70)) continue;
+            if (riskVal === "low" && !(hScore <= 40)) continue;
+
+            let hRiskClass = "risk-low", hColor = "#22C55E", hLevel = "LOW";
+            if (hScore > 70) { hRiskClass = "risk-high"; hColor = "#EF4444"; hLevel = "HIGH"; }
+            else if (hScore > 40) { hRiskClass = "risk-med"; hColor = "#F97316"; hLevel = "MEDIUM"; }
+
+            const dot = L.circleMarker([hLat, hLon], {
+                pane: "thermalHotspotPane",
+                renderer: _rawDotCanvasRenderer || undefined,
+                radius: isSelectedCluster ? 5 : 4,
+                color: "#0f172a",
+                weight: 1,
+                fillColor: hColor,
+                fillOpacity: 0.9
+            });
+            dot.riskScore = hScore;
+            dot.on("click", () => openDrawer(item.c.id, h.id));
+            dot.bindPopup(() => _buildRawHotspotPopupHtml(
+                item.c, item.displayNum, h, hLat, hLon, hScore, hRiskClass, hColor, hLevel
+            ), { className: "custom-tactical-popup-wrap" });
+            rawHotspotLayerGroup.addLayer(dot);
+            rendered++;
+        }
+    }
+}
+window._renderVisibleRawHotspotDots = _renderVisibleRawHotspotDots;
+
 function renderHotspotsUI(clusters, silent = false) {
     if (!clusters || !Array.isArray(clusters)) return;
 
@@ -4149,6 +4455,8 @@ function renderHotspotsUI(clusters, silent = false) {
     const statusVal = document.getElementById("filter-status")?.value || "all";
     const facVal = document.getElementById("filter-facility")?.value || "all";
     const confVal = document.getElementById("filter-confidence")?.value || "all";
+    _currentSidebarRiskVal = riskVal;
+
     const maxObsSig = _computeDatasetMaxObs(clusters) || "";
     const lastIdSig = clusters.length > 0 ? clusters[clusters.length - 1].id : 0;
     const govNonDefaultCount = clusters.reduce((acc, c) => acc + ((c.government_status && c.government_status !== "UNACKNOWLEDGED") ? 1 : 0), 0);
@@ -4160,6 +4468,8 @@ function renderHotspotsUI(clusters, silent = false) {
     const renderToken = ++_activeHotspotRenderToken;
 
     const incidentList = document.getElementById("cluster-list-container") || document.getElementById("incident-list");
+    const prevScrollTop = incidentList ? incidentList.scrollTop : 0;
+
     if (incidentList && !incidentList._delegatedClickBound) {
         incidentList._delegatedClickBound = true;
         incidentList.addEventListener("click", (ev) => {
@@ -4170,8 +4480,15 @@ function renderHotspotsUI(clusters, silent = false) {
             }
         });
     }
+    if (incidentList && !incidentList._scrollLoaderBound) {
+        incidentList._scrollLoaderBound = true;
+        incidentList.addEventListener("scroll", () => {
+            if (incidentList.scrollTop + incidentList.clientHeight >= incidentList.scrollHeight - 260) {
+                _appendSidebarCardsBatch(incidentList, 60);
+            }
+        }, { passive: true });
+    }
 
-    if (hotspotLayerGroup) hotspotLayerGroup.clearLayers();
     if (incidentList) incidentList.innerHTML = "";
     clusterMap = {};
     displayClusterMap = {};
@@ -4185,6 +4502,11 @@ function renderHotspotsUI(clusters, silent = false) {
     if (invQueueBadge) invQueueBadge.innerText = `${allClusters ? allClusters.length : clusters.length} Clusters`;
 
     if (clusters.length === 0) {
+        _preparedSidebarItems = [];
+        _sidebarRenderedCount = 0;
+        _lastMapMarkerSignature = null;
+        if (hotspotLayerGroup) hotspotLayerGroup.clearLayers();
+        if (rawHotspotLayerGroup) rawHotspotLayerGroup.clearLayers();
         window.hotspotMarkers = [];
         if (incidentList) {
             incidentList.innerHTML = `
@@ -4200,7 +4522,7 @@ function renderHotspotsUI(clusters, silent = false) {
         return;
     }
 
-    // Prepare metadata maps and per-cluster metadata synchronously (<15ms for 2500 clusters)
+    // Prepare metadata maps synchronously while preserving incoming priority sort order
     const prepared = [];
     for (let idx = 0; idx < clusters.length; idx++) {
         const c = clusters[idx];
@@ -4217,39 +4539,78 @@ function renderHotspotsUI(clusters, silent = false) {
         if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) continue;
 
         const constituentHotspots = c.hotspots || [];
-        let maxHotspotRisk = 0;
-        for (let hi = 0; hi < constituentHotspots.length; hi++) {
-            const rs = constituentHotspots[hi].risk_score;
-            if (rs && rs > maxHotspotRisk) maxHotspotRisk = rs;
-        }
-        if (maxHotspotRisk === 0 && c.risk_score) maxHotspotRisk = c.risk_score;
+        const clusterRisk = Math.round((Number(c.risk_score ?? c.risk ?? 0) || 0) * 10) / 10;
 
-        let maxRiskClass = "low";
-        let maxTierLabel = "LOW";
-        if (maxHotspotRisk > 70) {
-            maxRiskClass = "high";
-            maxTierLabel = "HIGH";
-        } else if (maxHotspotRisk > 40) {
-            maxRiskClass = "med";
-            maxTierLabel = "MEDIUM";
+        let clusterRiskClass = "low";
+        let clusterTierLabel = "LOW";
+        if (clusterRisk > 70.0) {
+            clusterRiskClass = "high";
+            clusterTierLabel = "HIGH";
+        } else if (clusterRisk > 40.0) {
+            clusterRiskClass = "med";
+            clusterTierLabel = "MEDIUM";
         }
 
         const tempFormatted = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : "UNAVAILABLE";
         const distFormatted = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined)
             ? `${c.dist_to_nearest_industry_km} km`
             : "None";
-        let siteFormatted = c.nearest_industry_name || "None";
-        if (siteFormatted.startsWith("NO_NEARBY") || siteFormatted === "None") {
-            siteFormatted = "No Nearby Facility";
-        }
+        const siteFormatted = formatFacilityDisplayName(c.nearest_industry_name || c.industrial_site);
+
         prepared.push({
             c, displayNum, cLat, cLon, constituentHotspots,
-            numConstituents: constituentHotspots.length || 1,
-            maxHotspotRisk, maxRiskClass, maxTierLabel,
+            numConstituents: c.detection_count || constituentHotspots.length || 1,
+            clusterRisk, clusterRiskClass, clusterTierLabel,
             tempFormatted, distFormatted, siteFormatted
         });
     }
 
+    _preparedSidebarItems = prepared;
+    _sidebarRenderedCount = 0;
+
+    // Frame 1: Render first 60 priority cards via windowed pagination (append more on scroll)
+    _appendSidebarCardsBatch(incidentList, 60);
+    if (selectedClusterId && !clusterCards[selectedClusterId]) {
+        const selIdx = prepared.findIndex(it => String(it.c.id) === String(selectedClusterId));
+        if (selIdx >= _sidebarRenderedCount) {
+            _appendSidebarCardsBatch(incidentList, (selIdx - _sidebarRenderedCount) + 1);
+        }
+    }
+    if (incidentList && prevScrollTop > 0 && silent) {
+        incidentList.scrollTop = prevScrollTop;
+    }
+
+    // Order-independent map signature: avoid rebuilding Leaflet markers when only sidebar order changes
+    let minId = Infinity, maxId = -Infinity, sumId = 0;
+    for (let i = 0; i < prepared.length; i++) {
+        const cid = Number(prepared[i].c.id) || 0;
+        if (cid < minId) minId = cid;
+        if (cid > maxId) maxId = cid;
+        sumId += cid;
+    }
+    const mapSignature = `${riskVal}_${statusVal}_${facVal}_${confVal}_${analystClusterSearchQuery}_${prepared.length}_${minId}_${maxId}_${sumId}_${maxObsSig}`;
+    const shouldRebuildMap = _lastMapMarkerSignature !== mapSignature || !window.hotspotMarkers || window.hotspotMarkers.length === 0;
+
+    const finalizeSecondaryViews = () => {
+        if (is3DMode) render3DHotspots();
+        const satView = document.getElementById("analyst-view-satellite");
+        const mlView = document.getElementById("analyst-view-ml");
+        const alertsView = document.getElementById("analyst-view-alerts");
+        const repView = document.getElementById("analyst-view-reports");
+        if (satView && satView.classList.contains("active")) renderSatelliteViewData();
+        if (mlView && mlView.classList.contains("active")) renderMLViewData();
+        if (alertsView && alertsView.classList.contains("active")) renderAlertsViewData();
+        if (repView && repView.classList.contains("active")) renderReportsViewData();
+        _renderVisibleRawHotspotDots();
+    };
+
+    if (!shouldRebuildMap) {
+        finalizeSecondaryViews();
+        return;
+    }
+    _lastMapMarkerSignature = mapSignature;
+
+    if (hotspotLayerGroup) hotspotLayerGroup.clearLayers();
     const hotspotMarkers = [];
     window.hotspotMarkers = hotspotMarkers;
 
@@ -4258,57 +4619,21 @@ function renderHotspotsUI(clusters, silent = false) {
             pane: "thermalHotspotPane",
             icon: L.divIcon({
                 className: "hotspot-marker-wrap",
-                html: `<div class="hotspot-tactical-pin" title="Cluster C-${item.displayNum} | Hotspots: ${item.numConstituents}"><span class="hotspot-dot"></span><span class="cluster-id-tag">C-${item.displayNum}</span></div>`,
+                html: `<div class="hotspot-tactical-pin" title="Cluster C-${item.displayNum} | Risk: ${item.clusterRisk}/100 | Hotspots: ${item.numConstituents}"><span class="hotspot-dot"></span><span class="cluster-id-tag">C-${item.displayNum}</span></div>`,
                 iconSize: [44, 16],
                 iconAnchor: [4, 8]
             })
         });
-        marker.riskScore = item.maxHotspotRisk;
+        marker.riskScore = item.clusterRisk;
         marker.clusterId = item.c.id;
         marker.displayId = item.displayNum;
         marker.bindPopup(() => _buildClusterPopupHtml(
             item.c, item.displayNum, item.cLat, item.cLon, item.numConstituents,
-            item.maxHotspotRisk, item.maxRiskClass, item.maxTierLabel,
+            item.clusterRisk, item.clusterRiskClass, item.clusterTierLabel,
             item.tempFormatted, item.siteFormatted, item.distFormatted
         ), { className: "custom-tactical-popup-wrap" });
         marker.on("click", () => openDrawer(item.c.id));
         return marker;
-    };
-
-    const appendChildMarkersForItem = (item, batchOut) => {
-        const list = item.constituentHotspots;
-        for (let i = 0; i < list.length; i++) {
-            const h = list[i];
-            const hLat = Number(h.latitude ?? h.lat);
-            const hLon = Number(h.longitude ?? h.lon);
-            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) continue;
-
-            const hScore = h.risk_score !== undefined && h.risk_score !== null ? Number(h.risk_score) : 0;
-            if (riskVal === "high" && !(hScore > 70)) continue;
-            if (riskVal === "med" && !(hScore > 40 && hScore <= 70)) continue;
-            if (riskVal === "low" && !(hScore <= 40)) continue;
-
-            let hRiskClass = "risk-low", hColor = "#22C55E", hLevel = "LOW";
-            if (hScore > 70) { hRiskClass = "risk-high"; hColor = "#EF4444"; hLevel = "HIGH"; }
-            else if (hScore > 40) { hRiskClass = "risk-med"; hColor = "#F97316"; hLevel = "MEDIUM"; }
-
-            const hMarker = L.marker([hLat, hLon], {
-                pane: "thermalHotspotPane",
-                icon: L.divIcon({
-                    className: "raw-hotspot-marker-wrap",
-                    html: `<div class="raw-hotspot-dot ${hRiskClass}" title="FIRMS Hotspot #${h.id} | Risk: ${hScore}/100"></div>`,
-                    iconSize: [8, 8],
-                    iconAnchor: [4, 4]
-                })
-            });
-            hMarker.riskScore = hScore;
-            hMarker.on("click", () => openDrawer(item.c.id, h.id));
-            hMarker.bindPopup(() => _buildRawHotspotPopupHtml(
-                item.c, item.displayNum, h, hLat, hLon, hScore, hRiskClass, hColor, hLevel
-            ), { className: "custom-tactical-popup-wrap" });
-            batchOut.push(hMarker);
-            hotspotMarkers.push(hMarker);
-        }
     };
 
     const addMarkersBatch = (batch) => {
@@ -4320,21 +4645,7 @@ function renderHotspotsUI(clusters, silent = false) {
         }
     };
 
-    // Frame 1: Render first 60 visible sidebar cards and first 300 centroid markers immediately
-    const INITIAL_CARDS = Math.min(60, prepared.length);
-    const INITIAL_PINS = Math.min(300, prepared.length);
-
-    if (incidentList) {
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < INITIAL_CARDS; i++) {
-            const it = prepared[i];
-            const card = _buildClusterCardEl(it.c, it.displayNum, it.cLat, it.cLon, it.maxHotspotRisk, it.maxRiskClass, it.maxTierLabel, it.siteFormatted, it.distFormatted);
-            clusterCards[it.c.id] = card;
-            frag.appendChild(card);
-        }
-        incidentList.appendChild(frag);
-    }
-
+    const INITIAL_PINS = Math.min(350, prepared.length);
     const initialBatch = [];
     for (let i = 0; i < INITIAL_PINS; i++) {
         const cm = buildCentroidMarker(prepared[i]);
@@ -4343,67 +4654,31 @@ function renderHotspotsUI(clusters, silent = false) {
     }
     addMarkersBatch(initialBatch);
 
-    // Phase 2 (non-blocking micro-chunks): finish remaining cards, centroid pins, child raw markers, and secondary views
-    let cardCursor = INITIAL_CARDS;
-    let markerCursor = 0; // Child markers for 0..INITIAL_PINS + centroid+child for INITIAL_PINS..end
-
-    const scheduleFrame = (fn) => setTimeout(fn, 0);
-
-    const runChunk = () => {
+    let markerCursor = INITIAL_PINS;
+    const runMarkerChunk = () => {
         if (renderToken !== _activeHotspotRenderToken) return;
-
-        // 1. Append next batch of offscreen sidebar cards
-        if (incidentList && cardCursor < prepared.length) {
-            const cardEnd = Math.min(cardCursor + 300, prepared.length);
-            const frag = document.createDocumentFragment();
-            for (let i = cardCursor; i < cardEnd; i++) {
-                const it = prepared[i];
-                const card = _buildClusterCardEl(it.c, it.displayNum, it.cLat, it.cLon, it.maxHotspotRisk, it.maxRiskClass, it.maxTierLabel, it.siteFormatted, it.distFormatted);
-                clusterCards[it.c.id] = card;
-                frag.appendChild(card);
-            }
-            incidentList.appendChild(frag);
-            cardCursor = cardEnd;
-        }
-
-        // 2. Build & add next batch of map markers
         if (markerCursor < prepared.length) {
             const markerBatch = [];
-            const mEnd = Math.min(markerCursor + 250, prepared.length);
+            const mEnd = Math.min(markerCursor + 450, prepared.length);
             for (let i = markerCursor; i < mEnd; i++) {
-                const it = prepared[i];
-                if (i >= INITIAL_PINS) {
-                    const cm = buildCentroidMarker(it);
-                    markerBatch.push(cm);
-                    hotspotMarkers.push(cm);
-                }
-                appendChildMarkersForItem(it, markerBatch);
+                const cm = buildCentroidMarker(prepared[i]);
+                markerBatch.push(cm);
+                hotspotMarkers.push(cm);
             }
             addMarkersBatch(markerBatch);
             markerCursor = mEnd;
         }
-
-        if (cardCursor < prepared.length || markerCursor < prepared.length) {
-            scheduleFrame(runChunk);
+        if (markerCursor < prepared.length) {
+            setTimeout(runMarkerChunk, 0);
             return;
         }
-
-        console.log(`[AgniSanket SWR] Map Markers Rendered: ${hotspotMarkers.length} (Tactical Centroid Pins + Risk Dots)`);
-        if (is3DMode) render3DHotspots();
-        renderSatelliteViewData();
-        renderMLViewData();
-        renderAlertsViewData();
-        renderReportsViewData();
+        finalizeSecondaryViews();
     };
 
-    if (cardCursor < prepared.length || markerCursor < prepared.length) {
-        scheduleFrame(runChunk);
+    if (markerCursor < prepared.length) {
+        setTimeout(runMarkerChunk, 0);
     } else {
-        if (is3DMode) render3DHotspots();
-        renderSatelliteViewData();
-        renderMLViewData();
-        renderAlertsViewData();
-        renderReportsViewData();
+        finalizeSecondaryViews();
     }
 }
 
@@ -4462,16 +4737,19 @@ async function loadHotspotClusters(silent = false, options = {}) {
     _isHotspotFetchInFlight = true;
 
     try {
-        const fetchOpts = hasRenderedFromCache ? { timeout: 15000 } : {};
+        const fetchOpts = { timeout: 25000, isCore: true };
         const fallback = hasRenderedFromCache ? null : "data/clusters.json";
         const clustersData = await fetchWithFallback(`${API_BASE}/api/hotspots?risk_threshold=0.0`, fallback, fetchOpts);
         if (!clustersData || !Array.isArray(clustersData)) return;
         if (getCacheUserScope() !== scopeAtStart) return;
 
         const incomingMaxObs = _computeDatasetMaxObs(clustersData);
-        const isLiveResp = Boolean(isLiveApiConnected);
+        const isLiveResp = Boolean(isLiveApiConnected && !window._agniFreshness?.usingCache);
 
-        // Guard against stale static fallback overwriting newer IndexedDB-hydrated dataset
+        // Guard against stale static/cached fallback overwriting newer live or IndexedDB-hydrated dataset
+        if (!isLiveResp && _hotspotsHasLiveLoaded) {
+            return;
+        }
         if (!isLiveResp && hasRenderedFromCache && window._agniLoadedHotspotsMeta?.latestObservation) {
             if (!incomingMaxObs || incomingMaxObs <= window._agniLoadedHotspotsMeta.latestObservation) {
                 console.log("[AgniSanket SWR] Preserving newer IndexedDB cached dataset over older fallback.");
@@ -4480,6 +4758,10 @@ async function loadHotspotClusters(silent = false, options = {}) {
         }
 
         _hotspotsHasLiveLoaded = isLiveResp;
+        if (window._agniFreshness) {
+            window._agniFreshness.hotspotsLoaded = isLiveResp;
+            if (isLiveResp) window._agniFreshness.hotspotsFailed = false;
+        }
         allClusters = clustersData;
         allClusters.forEach(c => normalizeClusterObject(c));
         window.allClusters = allClusters;
@@ -4634,7 +4916,7 @@ async function loadIndustrialFacilities(force = false) {
     _isFacilitiesFetchInFlight = true;
 
     try {
-        const facs = await fetchWithFallback(`${API_BASE}/api/facilities`, "data/facilities.json", { timeout: 12000 });
+        const facs = await fetchWithFallback(`${API_BASE}/api/facilities`, "data/facilities.json", { timeout: 20000, isOptional: true, subsystem: "facilities" });
         if (facs && Array.isArray(facs)) {
             _facilitiesHasLiveLoaded = true;
             cachedFacilities = facs;
@@ -4671,6 +4953,7 @@ function closeDrawer() {
 
     document.querySelectorAll(".incident-card").forEach(card => card.classList.remove("active"));
     if (highlightLayerGroup) highlightLayerGroup.clearLayers();
+    if (typeof _renderVisibleRawHotspotDots === "function") _renderVisibleRawHotspotDots();
     clear3DSelectionMarker();
 
     if (map) {
@@ -4783,9 +5066,17 @@ async function openDrawer(clusterId, hotspotId = null) {
     const rightPanel = document.querySelector(".right-panel");
     if (rightPanel) rightPanel.classList.add("expanded");
 
-    // Highlight selected incident card in sidebar list
+    // Highlight selected incident card in sidebar list (append windowed batch if beyond initial 60)
     document.querySelectorAll(".incident-card").forEach(card => card.classList.remove("active"));
-    const cardEl = clusterCards[cObj.id] || document.getElementById(`card-${cObj.id}`);
+    let cardEl = clusterCards[cObj.id] || document.getElementById(`card-${cObj.id}`);
+    if (!cardEl && _preparedSidebarItems && _preparedSidebarItems.length > _sidebarRenderedCount) {
+        const idx = _preparedSidebarItems.findIndex(it => String(it.c.id) === String(cObj.id));
+        const incList = document.getElementById("cluster-list-container") || document.getElementById("incident-list");
+        if (idx >= _sidebarRenderedCount && incList) {
+            _appendSidebarCardsBatch(incList, (idx - _sidebarRenderedCount) + 1);
+            cardEl = clusterCards[cObj.id] || document.getElementById(`card-${cObj.id}`);
+        }
+    }
     if (cardEl) {
         cardEl.classList.add("active");
         cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -4834,6 +5125,9 @@ async function openDrawer(clusterId, hotspotId = null) {
             });
             highlightLayerGroup.addLayer(pulseBeacon);
         }
+        if (typeof _renderVisibleRawHotspotDots === "function") {
+            _renderVisibleRawHotspotDots();
+        }
     }
 
     const setElemText = (id, val) => { const el = document.getElementById(id); if (el) el.innerText = val; };
@@ -4845,7 +5139,7 @@ async function openDrawer(clusterId, hotspotId = null) {
         const tCls = c.risk_score > 70 ? "risk-high" : (c.risk_score > 40 ? "risk-med" : "risk-low");
         const tempVal = (c.hotspot_max_temp_c !== null && c.hotspot_max_temp_c !== undefined) ? `${c.hotspot_max_temp_c} °C` : "UNAVAILABLE";
         const distVal = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined) ? `${c.dist_to_nearest_industry_km} km` : "None";
-        const siteVal = c.nearest_industry_name || "None";
+        const siteVal = formatFacilityDisplayName(c.nearest_industry_name || c.industrial_site);
         const satVal = c.satellite_status || "AVAILABLE";
         const hotspotCount = c.detection_count || c.num_hotspots || c.hotspots_count || 1;
 
@@ -6556,21 +6850,23 @@ window.triggerAutoScan = triggerAutoScan;
 window.handleHashRouting = handleHashRouting;
 
 async function triggerAutoScan() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!currentUser) return;
+
     const syncBadge = document.getElementById("auto-sync-badge");
     if (syncBadge) {
-        syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Refreshing data...`;
+        syncBadge.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Syncing status...`;
     }
     try {
         if (currentUser && currentUser.role === 'ADMIN') {
             const res = await fetch(`${API_BASE}/api/scan`, { method: "POST", headers: getAuthHeaders() });
             if (res.ok) {
                 await loadDashboardStats(true);
-                await loadHotspotClusters(true);
+                await loadHotspotClusters(true, { forceRefresh: true });
             }
         } else {
-            // For Analyst users, refresh available real data via authorized GET endpoints without Admin scan
+            // For Analyst users, poll lightweight /api/stats; hotspots reload automatically only if data changed
             await loadDashboardStats(true);
-            await loadHotspotClusters(true);
         }
     } catch (err) {
         console.error("[LIVE AUTO-SYNC ERROR]", err);
@@ -7056,7 +7352,7 @@ function renderDashboardView(hash) {
             initMap();
             loadDashboardStats();
             loadHotspotClusters();
-            loadIndustrialFacilities();
+            setTimeout(() => loadIndustrialFacilities(), 350);
         }
 
         const validGovSubviews = [
@@ -7103,8 +7399,8 @@ function renderDashboardView(hash) {
             initMap();
             loadDashboardStats();
             loadHotspotClusters();
-            loadIndustrialFacilities();
-        } else {
+            setTimeout(() => loadIndustrialFacilities(), 350);
+        } else if (!_hotspotsHasLiveLoaded) {
             loadHotspotClusters(true);
         }
 
@@ -13201,15 +13497,18 @@ function openBoomingAlertModal(forcedIncidentOrId = null) {
             }
         }
 
-        // 3. Fallback: Search allClusters (Analyst) or govIncidents (Gov Authority)
+        // 3. Fallback: Search strictly high-risk (> 70.0) clusters in allClusters or govIncidents
         if (!activeBoomingIncident) {
             const clusterPool = (window.allClusters && window.allClusters.length > 0) ? window.allClusters : (typeof allClusters !== "undefined" ? allClusters : null);
             if (clusterPool && clusterPool.length > 0) {
-                activeBoomingIncident = [...clusterPool].sort((a, b) => (Number(b.risk_score) || 0) - (Number(a.risk_score) || 0))[0];
+                const highPool = clusterPool.filter(isClusterHighRisk).sort(compareClustersByPriority);
+                if (highPool.length > 0) activeBoomingIncident = highPool[0];
             } else if (window.govIncidents && window.govIncidents.length > 0) {
-                activeBoomingIncident = window.govIncidents[0];
+                const highGov = window.govIncidents.filter(isClusterHighRisk).sort(compareClustersByPriority);
+                if (highGov.length > 0) activeBoomingIncident = highGov[0];
             } else if (typeof govIncidents !== "undefined" && govIncidents && govIncidents.length > 0) {
-                activeBoomingIncident = govIncidents[0];
+                const highGov = govIncidents.filter(isClusterHighRisk).sort(compareClustersByPriority);
+                if (highGov.length > 0) activeBoomingIncident = highGov[0];
             }
         }
 
@@ -13269,11 +13568,11 @@ function renderBoomingModalContent(incident, role) {
     const guideEl = document.getElementById("booming-action-guidance");
     const primaryBtn = document.getElementById("btn-booming-primary-action");
 
-    const dId = incident.display_id || incident.cluster_number || incident.id || "1113";
+    const dId = incident.display_id || incident.cluster_number || incident.id || "--";
     const rScore = Number(incident.risk_score || 0).toFixed(1);
     const frp = Number(incident.max_frp || incident.peak_frp || 0).toFixed(1);
-    const cls = incident.classification || incident.predicted_class || "Industrial Thermal Flare";
-    const loc = incident.nearest_industry || incident.nearest_industry_name || "Industrial Thermal Corridor";
+    const cls = incident.classification || incident.predicted_class || "Thermal Anomaly";
+    const loc = formatFacilityDisplayName(incident.nearest_industry || incident.nearest_industry_name || incident.industrial_site);
     const lat = Number(incident.centroid_lat || incident.latitude || 0).toFixed(4);
     const lon = Number(incident.centroid_lon || incident.longitude || 0).toFixed(4);
     const stat = incident.government_status || incident.status || "UNACKNOWLEDGED";
@@ -13306,39 +13605,50 @@ function renderBoomingModalContent(incident, role) {
 }
 
 function checkAndTriggerBoomingAlert(incidents, role) {
-    if (!incidents || !Array.isArray(incidents) || incidents.length === 0) return;
-    if (!currentUser) return;
+    const clearBannerAndModal = () => {
+        activeBoomingIncident = null;
+        const banner = document.getElementById("booming-critical-banner");
+        if (banner) {
+            banner.style.display = "none";
+            banner.removeAttribute("data-cluster-id");
+            banner.removeAttribute("data-incident-json");
+        }
+        if (typeof dismissBoomingAlertModal === "function") {
+            dismissBoomingAlertModal();
+        }
+    };
+
+    if (!incidents || !Array.isArray(incidents) || incidents.length === 0 || !currentUser) {
+        clearBannerAndModal();
+        return;
+    }
 
     let urgentList = [];
 
     if (role === "GOVERNMENT_AUTHORITY") {
+        // Strict High-Risk Threshold: risk_score > 70.0 and unresolved (never trigger solely on FRP or UNACKNOWLEDGED status)
         urgentList = incidents.filter(i => {
             const stat = (i.government_status || i.status || "").toUpperCase();
             if (stat === "RESOLVED") return false;
-            const r = Number(i.risk_score || 0);
-            const frp = Number(i.max_frp || 0);
-            const prio = (i.priority || "").toUpperCase();
-            return stat === "UNACKNOWLEDGED" || prio === "CRITICAL" || prio === "HIGH" || r >= 40.0 || frp >= 40.0;
+            return isClusterHighRisk(i);
         });
 
         urgentList.sort((a, b) => {
-            const statA = (a.government_status || a.status || "") === "UNACKNOWLEDGED" ? 1 : 0;
-            const statB = (b.government_status || b.status || "") === "UNACKNOWLEDGED" ? 1 : 0;
+            const statA = (a.government_status || a.status || "").toUpperCase() === "UNACKNOWLEDGED" ? 1 : 0;
+            const statB = (b.government_status || b.status || "").toUpperCase() === "UNACKNOWLEDGED" ? 1 : 0;
             if (statA !== statB) return statB - statA;
-            return (Number(b.risk_score) || 0) - (Number(a.risk_score) || 0);
+            return compareClustersByPriority(a, b);
         });
     } else if (role === "ANALYST") {
-        urgentList = incidents.filter(c => {
-            const r = Number(c.risk_score || 0);
-            const frp = Number(c.max_frp || 0);
-            const prio = (c.priority || "").toUpperCase();
-            return r >= 40.0 || prio === "CRITICAL" || prio === "HIGH" || frp >= 40.0;
-        });
-
-        urgentList.sort((a, b) => (Number(b.risk_score) || 0) - (Number(a.risk_score) || 0));
+        // Strict High-Risk Threshold: risk_score > 70.0 only (70.0 and high FRP alone never qualify)
+        urgentList = incidents.filter(c => isClusterHighRisk(c));
+        urgentList.sort(compareClustersByPriority);
     }
 
-    if (urgentList.length === 0) return;
+    if (urgentList.length === 0) {
+        clearBannerAndModal();
+        return;
+    }
 
     const topIncident = urgentList[0];
     activeBoomingIncident = topIncident;
@@ -13358,11 +13668,11 @@ function checkAndTriggerBoomingAlert(incidents, role) {
     }
     if (bannerText) {
         const dId = topIncident.display_id || topIncident.cluster_number || topIncident.id;
-        const rScore = Math.round(Number(topIncident.risk_score || 0));
+        const rScore = Number(topIncident.risk_score || 0).toFixed(1);
         const frp = Math.round(Number(topIncident.max_frp || 0));
-        const loc = topIncident.nearest_industry || topIncident.nearest_industry_name || "Thermal Sector";
+        const loc = formatFacilityDisplayName(topIncident.nearest_industry || topIncident.nearest_industry_name || topIncident.industrial_site);
         const roleMsg = role === "GOVERNMENT_AUTHORITY" ? "Immediate Dispatch / Acknowledgment Required" : "Immediate Telemetry Verification Required";
-        bannerText.innerHTML = `<strong>URGENT:</strong> Incident #${dId} (${loc}) has <strong>Risk Score ${rScore}/100</strong> and <strong>Peak FRP ${frp} MW</strong> — ${roleMsg}!`;
+        bannerText.innerHTML = `<strong>HIGH-RISK ANOMALY (&gt;70):</strong> Incident #${escapeHtml(String(dId))} (${escapeHtml(loc)}) has <strong>Risk Score ${escapeHtml(rScore)}/100</strong> and <strong>Peak FRP ${escapeHtml(String(frp))} MW</strong> — ${escapeHtml(roleMsg)}`;
     }
 
     const scopeBadge = document.getElementById("booming-scope-count");
