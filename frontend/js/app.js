@@ -253,15 +253,7 @@ function resolveCluster(identifier) {
 
     const cleanNum = str.match(/^\d+$/) ? parseInt(str, 10) : null;
 
-    // 2. If current window.selectedCluster matches this identifier, return it
-    if (window.selectedCluster) {
-        const sc = normalizeClusterObject(window.selectedCluster);
-        if (sc.id === identifier || sc.id === cleanNum || sc.display_id === cleanNum || sc.cluster_id === cleanNum) {
-            return sc;
-        }
-    }
-
-    // 3. Direct lookup in clusterMap by DB ID (primary key, e.g. 250 for C-151, or 100 for C-1)
+    // 2. Direct lookup in clusterMap / allClusters by primary DB ID BEFORE display_id
     if (clusterMap[identifier]) {
         return normalizeClusterObject(clusterMap[identifier]);
     }
@@ -269,8 +261,16 @@ function resolveCluster(identifier) {
         return normalizeClusterObject(clusterMap[cleanNum]);
     }
     if (window.allClusters && cleanNum !== null) {
-        const directFound = window.allClusters.find(item => item.id === cleanNum);
+        const directFound = window.allClusters.find(item => Number(item.id) === cleanNum);
         if (directFound) return normalizeClusterObject(directFound);
+    }
+
+    // 3. If current window.selectedCluster matches this DB ID (or fallback cluster_id), return it
+    if (window.selectedCluster) {
+        const sc = normalizeClusterObject(window.selectedCluster);
+        if (sc.id === identifier || (cleanNum !== null && (Number(sc.id) === cleanNum || Number(sc.cluster_id) === cleanNum))) {
+            return sc;
+        }
     }
 
     // 4. Lookup in displayClusterMap fallback by display number
@@ -281,13 +281,16 @@ function resolveCluster(identifier) {
         return normalizeClusterObject(displayClusterMap[str]);
     }
 
-    // 5. Scan clusters array fallback
+    // 5. Scan clusters array fallback (DB ID pass first, then display_id pass)
     for (const k in clusterMap) {
         const c = clusterMap[k];
-        if (cleanNum !== null && (c.display_id === cleanNum || c.cluster_number === cleanNum)) {
+        if (cleanNum !== null && Number(c.id) === cleanNum) {
             return normalizeClusterObject(c);
         }
-        if (cleanNum !== null && c.id === cleanNum) {
+    }
+    for (const k in clusterMap) {
+        const c = clusterMap[k];
+        if (cleanNum !== null && (Number(c.display_id) === cleanNum || Number(c.cluster_number) === cleanNum)) {
             return normalizeClusterObject(c);
         }
         if (String(c.display_id) === str || `C-${c.display_id}`.toLowerCase() === str.toLowerCase()) {
@@ -6165,6 +6168,25 @@ function renderInvestigationPanelPayload(data) {
     }
 }
 
+function _syncInvestigationPanelPosition() {
+    const panel = document.getElementById("incident-investigation-panel");
+    if (!panel || panel.classList.contains("hidden")) return;
+    const hdr = typeof document.querySelector === "function" ? document.querySelector(".app-header") : null;
+    let topOffset = 66;
+    if (hdr && typeof hdr.getBoundingClientRect === "function") {
+        const hdrRect = hdr.getBoundingClientRect();
+        if (hdrRect && hdrRect.height > 0 && hdrRect.bottom > 0) {
+            topOffset = Math.max(66, Math.ceil(hdrRect.bottom) + 8);
+        }
+    }
+    panel.style.top = `${topOffset}px`;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function" && !window._invPanelResizeBound) {
+    window._invPanelResizeBound = true;
+    window.addEventListener("resize", _syncInvestigationPanelPosition);
+}
+
 async function openInvestigationPanel(clusterOrId = null, forceRefresh = false) {
     let cObj = null;
     if (typeof clusterOrId === "object" && clusterOrId !== null) {
@@ -6188,6 +6210,7 @@ async function openInvestigationPanel(clusterOrId = null, forceRefresh = false) 
     _lastInvClickAt = now;
 
     panel.classList.remove("hidden");
+    _syncInvestigationPanelPosition();
     _activeInvestigationClusterId = cId;
 
     if (!cId) {
@@ -8250,6 +8273,32 @@ function navigateToAdminRoute(nav, query = null) {
 }
 window.navigateToAdminRoute = navigateToAdminRoute;
 
+function findAdminIncidentById(dbId) {
+    if (dbId === null || dbId === undefined || dbId === "") return null;
+    const numId = Number(dbId);
+    const matchDb = (x) => {
+        if (!x) return false;
+        if (x.id !== undefined && x.id !== null) {
+            return Number.isFinite(numId) ? Number(x.id) === numId : String(x.id) === String(dbId);
+        }
+        if (x.cluster_id !== undefined && x.cluster_id !== null) {
+            return Number.isFinite(numId) ? Number(x.cluster_id) === numId : String(x.cluster_id) === String(dbId);
+        }
+        return false;
+    };
+    return (adminIncidentsCache || []).find(matchDb) || (allClusters || []).find(matchDb) || null;
+}
+window.findAdminIncidentById = findAdminIncidentById;
+
+function findAdminIncidentByDisplayId(displayId) {
+    if (displayId === null || displayId === undefined || displayId === "") return null;
+    const numDisp = Number(displayId);
+    const matchDisp = (x) => x && x.display_id !== undefined && x.display_id !== null &&
+        (Number.isFinite(numDisp) ? Number(x.display_id) === numDisp : String(x.display_id) === String(displayId));
+    return (adminIncidentsCache || []).find(matchDisp) || (allClusters || []).find(matchDisp) || null;
+}
+window.findAdminIncidentByDisplayId = findAdminIncidentByDisplayId;
+
 function viewAdminIncidentDetailsFromDash(incidentId) {
     handleAdminSidebarNav("incidents");
     setTimeout(async () => {
@@ -8258,7 +8307,7 @@ function viewAdminIncidentDetailsFromDash(incidentId) {
                 await loadAdminIncidentsView();
             }
         }
-        const inc = (adminIncidentsCache || []).find(x => x.id == incidentId || x.display_id == incidentId || x.cluster_id == incidentId);
+        const inc = findAdminIncidentById(incidentId);
         const queryVal = inc ? (inc.display_id || inc.id) : incidentId;
         const searchInput = document.getElementById("admin-incidents-search-input");
         if (searchInput) {
@@ -9046,8 +9095,7 @@ function renderAdminInvMapMarkers(incidents) {
 }
 
 function selectAdminIncidentForInvestigation(clusterId) {
-    const inc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId) ||
-                (allClusters || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+    const inc = findAdminIncidentById(clusterId);
     if (!inc) return;
 
     selectedAdminIncidentCluster = inc;
@@ -9145,8 +9193,7 @@ function closeAdminInvestigationPanel() {
 window.closeAdminInvestigationPanel = closeAdminInvestigationPanel;
 
 function openAdminSatelliteInspection(clusterId) {
-    const inc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId) || 
-                (allClusters || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+    const inc = findAdminIncidentById(clusterId);
     const targetClusterId = inc ? (inc.id || inc.cluster_id || clusterId) : clusterId;
     selectedAdminSatelliteClusterId = targetClusterId;
     window.selectedAdminSatelliteClusterId = targetClusterId;
@@ -9293,20 +9340,25 @@ window.closeAdminIncidentDetailsModal = closeAdminIncidentDetailsModal;
 
 function openAdminUpdateStatusModalFromDetail() {
     closeAdminIncidentDetailsModal();
+    if (window._activeAdminDetailClusterId) {
+        openAdminUpdateStatusModal(window._activeAdminDetailClusterId);
+        return;
+    }
     const title = document.getElementById("admin-inc-modal-title")?.innerText || "";
     const m = title.match(/#(\d+)/);
     if (m) {
-        openAdminUpdateStatusModal(parseInt(m[1], 10));
+        const inc = findAdminIncidentByDisplayId(parseInt(m[1], 10));
+        if (inc) openAdminUpdateStatusModal(inc.id);
     }
 }
 window.openAdminUpdateStatusModalFromDetail = openAdminUpdateStatusModalFromDetail;
 
 function openAdminIncidentDetailsModal(clusterId) {
-    const inc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId) || 
-                (allClusters || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+    const inc = findAdminIncidentById(clusterId);
     if (!inc) return;
 
-    selectAdminIncidentForInvestigation(clusterId);
+    window._activeAdminDetailClusterId = inc.id;
+    selectAdminIncidentForInvestigation(inc.id);
 
     const modal = document.getElementById("admin-incident-detail-modal");
     const titleEl = document.getElementById("admin-inc-modal-title");
@@ -9395,8 +9447,7 @@ function openAdminIncidentDetailsModal(clusterId) {
 window.openAdminIncidentDetailsModal = openAdminIncidentDetailsModal;
 
 function openAdminUpdateStatusModal(clusterId) {
-    const inc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId) || 
-                (allClusters || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+    const inc = findAdminIncidentById(clusterId);
     if (!inc) {
         showToast("Incident data not found for #" + clusterId, "warning");
         return;
@@ -9451,7 +9502,7 @@ async function handleAdminUpdateIncidentStatusSubmit(e) {
         if (res.ok) {
             showToast(data.message || `Incident status updated to ${status}!`, "success");
             closeAdminUpdateStatusModal();
-            const targetInc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+            const targetInc = findAdminIncidentById(clusterId);
             if (targetInc) {
                 targetInc.government_status = status;
                 targetInc.government_notes = notes;
@@ -9469,8 +9520,7 @@ async function handleAdminUpdateIncidentStatusSubmit(e) {
 window.handleAdminUpdateIncidentStatusSubmit = handleAdminUpdateIncidentStatusSubmit;
 
 async function openAdminIncidentHistoryModal(clusterId) {
-    const inc = (adminIncidentsCache || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId) || 
-                (allClusters || []).find(x => x.id == clusterId || x.cluster_id == clusterId || x.display_id == clusterId);
+    const inc = findAdminIncidentById(clusterId);
     const dispId = inc ? (inc.display_id || inc.id) : clusterId;
     const targetClusterId = inc ? inc.id : clusterId;
 
@@ -11815,8 +11865,28 @@ function renderGovIncidentsTable(options = {}) {
     }).join('');
 }
 
+function findGovIncidentById(dbId) {
+    if (dbId === null || dbId === undefined || dbId === "") return null;
+    const numId = Number(dbId);
+    return (govIncidents || []).find(x =>
+        x && x.id !== undefined && x.id !== null &&
+        (Number.isFinite(numId) ? Number(x.id) === numId : String(x.id) === String(dbId))
+    ) || null;
+}
+window.findGovIncidentById = findGovIncidentById;
+
+function findGovIncidentByDisplayId(displayId) {
+    if (displayId === null || displayId === undefined || displayId === "") return null;
+    const numDisp = Number(displayId);
+    return (govIncidents || []).find(x =>
+        x && x.display_id !== undefined && x.display_id !== null &&
+        (Number.isFinite(numDisp) ? Number(x.display_id) === numDisp : String(x.display_id) === String(displayId))
+    ) || null;
+}
+window.findGovIncidentByDisplayId = findGovIncidentByDisplayId;
+
 function openGovDrawer(clusterId) {
-    const inc = govIncidents.find(x => x.id === clusterId || x.display_id === clusterId);
+    const inc = findGovIncidentById(clusterId);
     if (!inc) return;
 
     selectedGovIncidentId = inc.id;
@@ -11948,7 +12018,7 @@ function renderGovDrawerHistoryForIncident(inc) {
     const histContainer = document.getElementById("gov-drawer-history-log");
     if (!histContainer) return;
 
-    const matching = (govAuditHistory || []).filter(h => h.cluster_id === inc.id || h.display_id === inc.display_id);
+    const matching = (govAuditHistory || []).filter(h => (h.cluster_id !== undefined && h.cluster_id !== null) ? Number(h.cluster_id) === Number(inc.id) : Number(h.display_id) === Number(inc.display_id));
 
     if (matching.length > 0) {
         histContainer.innerHTML = matching.map(h => {
@@ -12221,7 +12291,7 @@ async function loadGovIncidentInvestigation(preferredClusterId = null) {
 }
 
 function renderGovIncidentInvestigation(clusterId) {
-    const inc = (govIncidents || []).find(x => x.id === Number(clusterId) || x.display_id === Number(clusterId) || String(x.id) === String(clusterId) || String(x.display_id) === String(clusterId)) || (govIncidents && govIncidents[0] ? govIncidents[0] : null);
+    const inc = findGovIncidentById(clusterId) || (govIncidents && govIncidents[0] ? govIncidents[0] : null);
     if (!inc) return;
 
     selectedGovIncidentId = inc.id;
@@ -12267,7 +12337,7 @@ function renderGovIncidentInvestigation(clusterId) {
 
     const histContainer = document.getElementById("gov-inv-history-log");
     if (histContainer) {
-        const matching = (govAuditHistory || []).filter(h => h.cluster_id === inc.id || h.display_id === inc.display_id);
+        const matching = (govAuditHistory || []).filter(h => (h.cluster_id !== undefined && h.cluster_id !== null) ? Number(h.cluster_id) === Number(inc.id) : Number(h.display_id) === Number(inc.display_id));
         if (matching.length > 0) {
             histContainer.innerHTML = matching.map(h => {
                 const status = h.action_status || h.status || "ACTION TAKEN";
@@ -12309,10 +12379,14 @@ function renderGovIncidentInvestigation(clusterId) {
 }
 
 // 4. Dispatch Management Controller
-async function loadGovDispatchManagement() {
+async function loadGovDispatchManagement(preferredClusterId = null) {
     if (!govIncidents || govIncidents.length === 0) {
         await loadGovernmentDashboard();
     }
+
+    const targetClusterId = (typeof preferredClusterId === "number" || (typeof preferredClusterId === "string" && /^\d+$/.test(preferredClusterId)))
+        ? Number(preferredClusterId)
+        : selectedGovIncidentId;
 
     try {
         const dispatches = await fetchWithFallback(`${API_BASE}/api/government/dispatches`, "data/gov_dispatches.json", { headers: getAuthHeaders() });
@@ -12335,7 +12409,7 @@ async function loadGovDispatchManagement() {
     // Populate Target Incident Select (bounded for DOM speed, keeping selected incident included)
     const incSelect = document.getElementById("gov-dispatch-incident-select");
     if (incSelect) {
-        _populateGovIncidentSelect(incSelect, govIncidents, selectedGovIncidentId, true);
+        _populateGovIncidentSelect(incSelect, govIncidents, targetClusterId, true);
     }
 
     // Update KPI counters
@@ -12492,11 +12566,9 @@ async function loadGovSatelliteVerification(preferredClusterId = null) {
     const select = document.getElementById("gov-satver-cluster-select");
     if (!select) return;
 
-    select.innerHTML = govIncidents.map(i => `
-        <option value="${i.id}" ${(preferredClusterId && preferredClusterId === i.id) || (!preferredClusterId && selectedGovIncidentId === i.id) ? 'selected' : ''}>
-            #${i.display_id} - ${i.nearest_industry_name} (${i.max_frp} MW)
-        </option>
-    `).join('');
+    if (govIncidents && govIncidents.length > 0) {
+        _populateGovIncidentSelect(select, govIncidents, preferredClusterId || selectedGovIncidentId, false);
+    }
 
     const targetId = preferredClusterId || (select.value ? Number(select.value) : (govIncidents[0] ? govIncidents[0].id : null));
     if (targetId) {
@@ -12505,7 +12577,7 @@ async function loadGovSatelliteVerification(preferredClusterId = null) {
 }
 
 function renderGovSatelliteVerification(clusterId) {
-    const inc = govIncidents.find(x => x.id === clusterId || x.display_id === clusterId);
+    const inc = findGovIncidentById(clusterId);
     if (!inc) return;
 
     selectedGovIncidentId = inc.id;
@@ -13464,7 +13536,7 @@ function initGovernmentListeners() {
 
 // 3D View Helper for Government Official
 function triggerGov3DView(clusterId = null) {
-    const inc = govIncidents.find(x => x.id === clusterId || x.display_id === clusterId) || (govIncidents && govIncidents[0] ? govIncidents[0] : null);
+    const inc = findGovIncidentById(clusterId) || (govIncidents && govIncidents[0] ? govIncidents[0] : null);
     if (inc) {
         if (typeof open3DViewer === "function") {
             open3DViewer(inc.id, inc.centroid_lat, inc.centroid_lon);

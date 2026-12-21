@@ -2484,6 +2484,64 @@ button.demo-access-card,
     transform: translateY(-1px) !important;
 }
 
+.btn-gov-quick-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 4px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    line-height: 1.2;
+    transition: all 0.15s ease;
+    background: rgba(30, 41, 59, 0.9);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.32);
+}
+
+.btn-gov-quick-action.ack {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.42);
+}
+
+.btn-gov-quick-action.ack:hover {
+    background: rgba(16, 185, 129, 0.28);
+    color: #ffffff;
+}
+
+.btn-gov-quick-action.dispatch {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.42);
+}
+
+.btn-gov-quick-action.dispatch:hover {
+    background: rgba(245, 158, 11, 0.28);
+    color: #ffffff;
+}
+
+.btn-gov-quick-action.details {
+    background: rgba(56, 189, 248, 0.14);
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.4);
+}
+
+.btn-gov-quick-action.details:hover {
+    background: rgba(56, 189, 248, 0.26);
+    color: #ffffff;
+}
+
+@media (max-width: 1180px) {
+    .btn-gov-quick-action {
+        padding: 3px 6px;
+        font-size: 10px;
+    }
+}
+
 /* Priority Badges */
 .badge-priority-critical {
     background: rgba(239, 68, 68, 0.25) !important;
@@ -9428,9 +9486,15 @@ button.demo-access-card,
 .inv-rec-prio.MEDIUM { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
 .inv-rec-prio.LOW { background: rgba(34, 197, 94, 0.2); color: #86efac; }
 
+@media (max-width: 1120px) {
+    .inv-assistant-panel {
+        top: 106px;
+    }
+}
+
 @media (max-width: 768px) {
     .inv-assistant-panel {
-        top: 62px;
+        top: 158px;
         left: 8px;
         right: 8px;
         bottom: 8px;
@@ -9547,7 +9611,7 @@ button.demo-access-card,
     overflow-y: auto;
     overflow-x: hidden;
     background: #080d1a;
-    padding: 10px 16px 24px 16px;
+    padding: 10px 16px 76px 16px;
     display: flex;
     flex-direction: column;
     box-sizing: border-box;
@@ -9559,6 +9623,8 @@ button.demo-access-card,
     gap: 12px;
     width: 100%;
     min-height: 100%;
+    padding-bottom: 64px;
+    box-sizing: border-box;
 }
 
 #gov-view-command-center {
@@ -9568,8 +9634,27 @@ button.demo-access-card,
     width: 100%;
     flex: 1;
     min-height: 0;
+    padding-bottom: 56px;
     overflow-y: auto;
     overflow-x: hidden;
+    box-sizing: border-box;
+}
+
+.gov-pagination-bar {
+    padding-right: 16px;
+}
+
+#gov-view-live-incidents .gov-table-card {
+    height: auto !important;
+    min-height: 0 !important;
+}
+
+@media (max-width: 1180px) {
+    .gov-live-incidents-table th,
+    .gov-live-incidents-table td {
+        padding: 8px 4px !important;
+        font-size: 11px !important;
+    }
 }
 
 .gov-section-header {

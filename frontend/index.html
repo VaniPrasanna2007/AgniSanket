@@ -2901,17 +2901,17 @@
                             <h4 style="font-size: 13px; font-weight: 700; margin: 0; color: #fff;"><i class="fa-solid fa-satellite-dish"></i> Live Stream Registry</h4>
                             <span id="gov-live-count-badge" style="font-size: 11px; color: var(--text-muted);">Showing 0 incidents</span>
                         </div>
-                        <div class="gov-table-scroll" style="max-height: 580px; overflow-y: auto;">
-                            <table class="metrics-table gov-incidents-table" style="width: 100%; border-collapse: collapse;">
+                        <div class="gov-table-scroll" style="max-height: calc(100vh - 320px); min-height: 240px; overflow-y: auto; overflow-x: auto;">
+                            <table class="metrics-table gov-incidents-table gov-live-incidents-table" style="width: 100%; border-collapse: collapse;">
                                 <thead>
                                     <tr style="border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-size: 11px;">
-                                        <th style="padding: 10px 8px; text-align: left; width: 70px;">Incident #</th>
-                                        <th style="padding: 10px 8px; text-align: left;">Facility / Location Context</th>
-                                        <th style="padding: 10px 8px; text-align: center; width: 80px;">Peak FRP</th>
-                                        <th style="padding: 10px 8px; text-align: center; width: 80px;">Risk Score</th>
-                                        <th style="padding: 10px 8px; text-align: center; width: 90px;">Priority</th>
-                                        <th style="padding: 10px 8px; text-align: center; width: 120px;">Status</th>
-                                        <th style="padding: 10px 8px; text-align: right; width: 180px;">Tactical Directives</th>
+                                        <th style="padding: 8px 6px; text-align: left; width: 64px;">Incident #</th>
+                                        <th style="padding: 8px 6px; text-align: left;">Facility / Location Context</th>
+                                        <th style="padding: 8px 6px; text-align: center; width: 66px;">Peak FRP</th>
+                                        <th style="padding: 8px 6px; text-align: center; width: 66px;">Risk Score</th>
+                                        <th style="padding: 8px 6px; text-align: center; width: 82px;">Priority</th>
+                                        <th style="padding: 8px 6px; text-align: center; width: 112px;">Status</th>
+                                        <th style="padding: 8px 6px; text-align: right; width: 192px;">Tactical Directives</th>
                                     </tr>
                                 </thead>
                                 <tbody id="gov-live-table-tbody">
