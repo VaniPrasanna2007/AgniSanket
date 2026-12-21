@@ -2416,6 +2416,49 @@ button.demo-access-card,
     display: block;
 }
 
+.gov-pagination-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border-color);
+    background: rgba(11, 15, 25, 0.72);
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+}
+
+.gov-pagination-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.gov-page-btn {
+    background: rgba(30, 41, 59, 0.85);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.gov-page-btn:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #ffffff;
+}
+
+.gov-page-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+}
+
 .btn-gov-manage {
     background: rgba(56, 189, 248, 0.1) !important;
     border: 1px solid rgba(56, 189, 248, 0.35) !important;
@@ -5484,8 +5527,49 @@ button.demo-access-card,
 .tri-green { flex: 1; background: #138808; }
 
 /* ==========================================================================
-   ANALYST DASHBOARD RESPONSIVE RULES
+   RESPONSIVE HEADER & ANALYST DASHBOARD RULES
    ========================================================================== */
+@media (max-width: 1520px) {
+    .app-header {
+        height: auto;
+        min-height: 54px;
+        padding: 8px 16px;
+        flex-wrap: wrap;
+        white-space: normal;
+        gap: 6px 12px;
+    }
+    .header-brand-left {
+        flex: 1 1 auto;
+        min-width: 0;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .header-actions {
+        flex: 1 1 auto;
+        min-width: 0;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 6px 8px;
+    }
+    .auth-header-widget {
+        flex-shrink: 0;
+        gap: 8px;
+    }
+    .model-badge,
+    .header-system-status-badge {
+        padding: 4px 8px;
+        font-size: 10.5px;
+    }
+    .header-actions-divider {
+        display: none;
+    }
+    .dashboard-view {
+        height: auto !important;
+        flex: 1 1 0;
+        min-height: 0;
+    }
+}
+
 @media (max-width: 1200px) {
     .analyst-middle-grid {
         grid-template-columns: 1fr 340px;

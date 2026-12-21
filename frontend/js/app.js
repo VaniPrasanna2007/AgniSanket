@@ -325,6 +325,9 @@ let pendingPostAuthHash = null;
 let currentAlertFilter = "all";
 
 // Multi-Dashboard & Government State Variables
+const GOV_INCIDENTS_PAGE_SIZE = 50;
+let govMainPage = 1;
+let govLivePage = 1;
 let currentGovFilter = "ALL";
 let govSearchQuery = "";
 let govIncidents = [];
@@ -1664,7 +1667,9 @@ function initMap() {
     _rawDotCanvasRenderer = L.canvas({ pane: 'thermalHotspotPane', padding: 0.5 });
     rawHotspotLayerGroup = L.layerGroup({ pane: 'thermalHotspotPane' }).addTo(map);
     map.on('zoomend moveend', () => {
-        if (typeof _renderVisibleRawHotspotDots === 'function') {
+        if (typeof _scheduleVisibleRawHotspotDots === 'function') {
+            _scheduleVisibleRawHotspotDots();
+        } else if (typeof _renderVisibleRawHotspotDots === 'function') {
             _renderVisibleRawHotspotDots();
         }
     });
@@ -1672,12 +1677,14 @@ function initMap() {
     // Initialise hotspotLayerGroup with Leaflet.markercluster (or fallback to layerGroup)
     if (typeof L.markerClusterGroup === 'function') {
         hotspotLayerGroup = L.markerClusterGroup({
-            maxClusterRadius: 35,
+            maxClusterRadius: 42,
             spiderfyOnMaxZoom: true,
             showCoverageOnHover: false,
             zoomToBoundsOnClick: true,
-            disableClusteringAtZoom: 14,
+            disableClusteringAtZoom: 16,
             chunkedLoading: true,
+            chunkInterval: 50,
+            chunkDelay: 20,
             animate: false,
             animateAddingMarkers: false,
             removeOutsideVisibleBounds: true,
@@ -4382,37 +4389,60 @@ function _appendSidebarCardsBatch(incidentList, batchSize = 60) {
     }
 }
 
-function _renderVisibleRawHotspotDots() {
+let _rawDotsScheduleTimer = null;
+let _lastRawDotsRenderSig = null;
+
+function _scheduleVisibleRawHotspotDots() {
+    if (_rawDotsScheduleTimer) {
+        clearTimeout(_rawDotsScheduleTimer);
+    }
+    _rawDotsScheduleTimer = setTimeout(() => {
+        _rawDotsScheduleTimer = null;
+        if (typeof _renderVisibleRawHotspotDots === "function") {
+            _renderVisibleRawHotspotDots(false);
+        }
+    }, 75);
+}
+window._scheduleVisibleRawHotspotDots = _scheduleVisibleRawHotspotDots;
+
+function _renderVisibleRawHotspotDots(force = true) {
     if (!map || !rawHotspotLayerGroup) return;
     const layerChk = document.getElementById("layer-hotspots");
     if (layerChk && !layerChk.checked) {
+        _lastRawDotsRenderSig = null;
         rawHotspotLayerGroup.clearLayers();
         return;
     }
 
     const zoom = typeof map.getZoom === "function" ? map.getZoom() : 5;
     const hasSelection = Boolean(selectedClusterId);
-    if (zoom < 9 && !hasSelection) {
-        rawHotspotLayerGroup.clearLayers();
+    if (zoom < 10 && !hasSelection) {
+        if (_lastRawDotsRenderSig !== "CLEARED_LOW_ZOOM") {
+            rawHotspotLayerGroup.clearLayers();
+            _lastRawDotsRenderSig = "CLEARED_LOW_ZOOM";
+        }
         return;
     }
 
     const bounds = typeof map.getBounds === "function" ? map.getBounds().pad(0.15) : null;
+    const bKey = bounds
+        ? `${bounds.getSouth().toFixed(2)},${bounds.getWest().toFixed(2)},${bounds.getNorth().toFixed(2)},${bounds.getEast().toFixed(2)}`
+        : "none";
     const riskVal = _currentSidebarRiskVal || "all";
+    const sourceItems = _preparedSidebarItems || [];
+    const renderSig = `${zoom}_${bKey}_${riskVal}_${selectedClusterId || ""}_${sourceItems.length}`;
+    if (!force && _lastRawDotsRenderSig === renderSig) {
+        return;
+    }
+    _lastRawDotsRenderSig = renderSig;
     rawHotspotLayerGroup.clearLayers();
 
-    const MAX_RAW_DOTS = 600;
+    const MAX_RAW_DOTS = 250;
     let rendered = 0;
-    const sourceItems = _preparedSidebarItems || [];
 
-    for (let idx = 0; idx < sourceItems.length && rendered < MAX_RAW_DOTS; idx++) {
-        const item = sourceItems[idx];
-        const isSelectedCluster = hasSelection && String(item.c.id) === String(selectedClusterId);
-        if (zoom < 9 && !isSelectedCluster) continue;
-        if (bounds && !isSelectedCluster && !bounds.contains([item.cLat, item.cLon])) continue;
-
+    const addClusterRawDots = (item, isSelectedCluster, respectCap) => {
         const list = item.constituentHotspots;
-        for (let i = 0; i < list.length && rendered < MAX_RAW_DOTS; i++) {
+        for (let i = 0; i < list.length && (!respectCap || rendered < MAX_RAW_DOTS); i++) {
             const h = list[i];
             const hLat = Number(h.latitude ?? h.lat);
             const hLon = Number(h.longitude ?? h.lon);
@@ -4444,6 +4474,23 @@ function _renderVisibleRawHotspotDots() {
             rawHotspotLayerGroup.addLayer(dot);
             rendered++;
         }
+    };
+
+    // Always render all FIRMS observations of the selected cluster regardless of zoom
+    if (hasSelection) {
+        const selItem = sourceItems.find(it => String(it.c.id) === String(selectedClusterId));
+        if (selItem) {
+            addClusterRawDots(selItem, true, false);
+        }
+    }
+
+    if (zoom < 10) return;
+
+    for (let idx = 0; idx < sourceItems.length && rendered < MAX_RAW_DOTS; idx++) {
+        const item = sourceItems[idx];
+        if (hasSelection && String(item.c.id) === String(selectedClusterId)) continue;
+        if (bounds && !bounds.contains([item.cLat, item.cLon])) continue;
+        addClusterRawDots(item, false, true);
     }
 }
 window._renderVisibleRawHotspotDots = _renderVisibleRawHotspotDots;
@@ -4825,64 +4872,68 @@ async function loadHotspotClusters(silent = false, options = {}) {
     }
 }
 
+function _createFacilityMarker(f) {
+    const safeName = (f.name || 'Industrial Facility').replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+    const marker = L.marker([f.latitude, f.longitude], {
+        pane: 'osmFacilityPane',
+        icon: L.divIcon({
+            className: 'osm-facility-div-wrap',
+            html: `<div class="osm-factory-marker" data-osm-id="${f.osm_id || ''}"><i class="fa-solid fa-industry"></i></div>`,
+            iconSize: [14, 14],
+            iconAnchor: [7, 7]
+        })
+    });
+
+    marker.bindTooltip(() => `
+        <div class="osm-facility-hover-tip">
+            <div class="tip-type">Industrial Facility</div>
+            <div class="tip-name">${safeName}</div>
+        </div>
+    `, {
+        direction: 'top',
+        offset: [0, -6],
+        className: 'custom-facility-tooltip',
+        opacity: 1
+    });
+
+    marker.bindPopup(() => `
+        <div class="map-tactical-popup">
+            <div class="popup-title-bar osm">
+                <span><i class="fa-solid fa-industry"></i> Industrial Facility</span>
+                <span class="popup-osm-tag">OSM Verified</span>
+            </div>
+            <div class="popup-body">
+                <div class="popup-row"><b>Facility:</b> <span>${safeName}</span></div>
+                <div class="popup-row"><b>Type:</b> <span>${escapeHtml(f.facility_type || 'Industrial Area')}</span></div>
+                <div class="popup-row"><b>OSM ID:</b> <span class="font-mono">${escapeHtml(f.osm_id || 'N/A')}</span></div>
+                <div class="popup-row"><b>Location:</b> <span class="font-mono">${Number(f.latitude).toFixed(3)}°N, ${Number(f.longitude).toFixed(3)}°E</span></div>
+            </div>
+        </div>
+    `, { className: 'custom-tactical-popup-wrap' });
+
+    marker.on('click', () => {
+        document.querySelectorAll('.osm-factory-marker.selected').forEach(el => el.classList.remove('selected'));
+        const el = marker.getElement()?.querySelector('.osm-factory-marker');
+        if (el) el.classList.add('selected');
+    });
+
+    marker.on('popupclose', () => {
+        const el = marker.getElement()?.querySelector('.osm-factory-marker');
+        if (el) el.classList.remove('selected');
+    });
+
+    return marker;
+}
+
 function renderFacilitiesUI(facs) {
     if (!facs || !Array.isArray(facs) || !facilityLayerGroup) return;
 
     facilityLayerGroup.clearLayers();
 
     const markers = [];
-    facs.forEach(f => {
-        const safeName = (f.name || 'Industrial Facility').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
-        const marker = L.marker([f.latitude, f.longitude], {
-            pane: 'osmFacilityPane',
-            icon: L.divIcon({
-                className: 'osm-facility-div-wrap',
-                html: `<div class="osm-factory-marker" data-osm-id="${f.osm_id || ''}"><i class="fa-solid fa-industry"></i></div>`,
-                iconSize: [14, 14],
-                iconAnchor: [7, 7]
-            })
-        });
-
-        marker.bindTooltip(`
-            <div class="osm-facility-hover-tip">
-                <div class="tip-type">Industrial Facility</div>
-                <div class="tip-name">${safeName}</div>
-            </div>
-        `, {
-            direction: 'top',
-            offset: [0, -6],
-            className: 'custom-facility-tooltip',
-            opacity: 1
-        });
-
-        marker.bindPopup(`
-            <div class="map-tactical-popup">
-                <div class="popup-title-bar osm">
-                    <span><i class="fa-solid fa-industry"></i> Industrial Facility</span>
-                    <span class="popup-osm-tag">OSM Verified</span>
-                </div>
-                <div class="popup-body">
-                    <div class="popup-row"><b>Facility:</b> <span>${safeName}</span></div>
-                    <div class="popup-row"><b>Type:</b> <span>${f.facility_type || 'Industrial Area'}</span></div>
-                    <div class="popup-row"><b>OSM ID:</b> <span class="font-mono">${f.osm_id || 'N/A'}</span></div>
-                    <div class="popup-row"><b>Location:</b> <span class="font-mono">${f.latitude.toFixed(3)}°N, ${f.longitude.toFixed(3)}°E</span></div>
-                </div>
-            </div>
-        `, { className: 'custom-tactical-popup-wrap' });
-
-        marker.on('click', () => {
-            document.querySelectorAll('.osm-factory-marker.selected').forEach(el => el.classList.remove('selected'));
-            const el = marker.getElement()?.querySelector('.osm-factory-marker');
-            if (el) el.classList.add('selected');
-        });
-
-        marker.on('popupclose', () => {
-            const el = marker.getElement()?.querySelector('.osm-factory-marker');
-            if (el) el.classList.remove('selected');
-        });
-
-        markers.push(marker);
-    });
+    for (let i = 0; i < facs.length; i++) {
+        markers.push(_createFacilityMarker(facs[i]));
+    }
 
     if (typeof facilityLayerGroup.addLayers === 'function') {
         facilityLayerGroup.addLayers(markers);
@@ -10169,12 +10220,14 @@ async function loadAdminMapView() {
         // Marker cluster groups matching Analyst Dashboard
         if (typeof L.markerClusterGroup === 'function') {
             adminMapHotspotsLayer = L.markerClusterGroup({
-                maxClusterRadius: 35,
+                maxClusterRadius: 42,
                 spiderfyOnMaxZoom: true,
                 showCoverageOnHover: false,
                 zoomToBoundsOnClick: true,
-                disableClusteringAtZoom: 14,
+                disableClusteringAtZoom: 16,
                 chunkedLoading: true,
+                chunkInterval: 50,
+                chunkDelay: 20,
                 animate: false,
                 animateAddingMarkers: false,
                 removeOutsideVisibleBounds: true,
@@ -10193,12 +10246,14 @@ async function loadAdminMapView() {
             }).addTo(adminLeafletMap);
 
             adminMapFacilitiesLayer = L.markerClusterGroup({
-                maxClusterRadius: 35,
+                maxClusterRadius: 40,
                 spiderfyOnMaxZoom: false,
                 showCoverageOnHover: false,
                 zoomToBoundsOnClick: true,
-                disableClusteringAtZoom: 13,
+                disableClusteringAtZoom: 15,
                 chunkedLoading: true,
+                chunkInterval: 50,
+                chunkDelay: 20,
                 animate: false,
                 animateAddingMarkers: false,
                 removeOutsideVisibleBounds: true,
@@ -10217,6 +10272,14 @@ async function loadAdminMapView() {
             adminMapHotspotsLayer = L.layerGroup({ pane: 'thermalHotspotPane' }).addTo(adminLeafletMap);
             adminMapFacilitiesLayer = L.layerGroup({ pane: 'osmFacilityPane' }).addTo(adminLeafletMap);
         }
+
+        window._adminRawCanvasRenderer = L.canvas({ pane: 'thermalHotspotPane', padding: 0.5 });
+        window.adminMapRawHotspotsLayer = L.layerGroup({ pane: 'thermalHotspotPane' }).addTo(adminLeafletMap);
+        adminLeafletMap.on('zoomend moveend', () => {
+            if (typeof _scheduleAdminVisibleRawDots === 'function') {
+                _scheduleAdminVisibleRawDots();
+            }
+        });
 
         setTimeout(() => {
             adminLeafletMap.invalidateSize();
@@ -10264,135 +10327,71 @@ async function loadAdminMapView() {
     }
 }
 
-function renderAdminMapMarkers(incidents) {
-    if (!adminMapHotspotsLayer) return;
-    adminMapHotspotsLayer.clearLayers();
+let _activeAdminMapRenderToken = 0;
+let _adminFilteredClusters = [];
+let _adminRawScheduleTimer = null;
+let _lastAdminRawSig = null;
 
-    const riskFilter = document.getElementById("admin-map-risk-filter")?.value || "ALL";
+function _scheduleAdminVisibleRawDots() {
+    if (_adminRawScheduleTimer) clearTimeout(_adminRawScheduleTimer);
+    _adminRawScheduleTimer = setTimeout(() => {
+        _adminRawScheduleTimer = null;
+        _renderAdminVisibleRawDots(false);
+    }, 75);
+}
 
-    let filtered = incidents;
-    if (riskFilter === "CRITICAL") {
-        filtered = incidents.filter(c => (c.risk_score || 0) > 70);
-    } else if (riskFilter === "HIGH") {
-        filtered = incidents.filter(c => (c.risk_score || 0) > 50);
-    } else if (riskFilter === "MODERATE") {
-        filtered = incidents.filter(c => (c.risk_score || 0) <= 50);
+function _renderAdminVisibleRawDots(force = true) {
+    if (!adminLeafletMap || !window.adminMapRawHotspotsLayer) return;
+    const zoom = typeof adminLeafletMap.getZoom === "function" ? adminLeafletMap.getZoom() : 5;
+    if (zoom < 10) {
+        if (_lastAdminRawSig !== "LOW") {
+            window.adminMapRawHotspotsLayer.clearLayers();
+            _lastAdminRawSig = "LOW";
+        }
+        return;
     }
 
-    const markers = [];
+    const bounds = typeof adminLeafletMap.getBounds === "function" ? adminLeafletMap.getBounds().pad(0.15) : null;
+    const bKey = bounds
+        ? `${bounds.getSouth().toFixed(2)},${bounds.getWest().toFixed(2)},${bounds.getNorth().toFixed(2)},${bounds.getEast().toFixed(2)}`
+        : "none";
+    const sig = `${zoom}_${bKey}_${_adminFilteredClusters.length}`;
+    if (!force && _lastAdminRawSig === sig) return;
+    _lastAdminRawSig = sig;
 
-    filtered.forEach(c => {
-        normalizeClusterObject(c);
-        const displayNum = c.display_id || c.cluster_number || c.id;
-        const constituentHotspots = c.hotspots || [];
-        const numConstituents = constituentHotspots.length || 1;
+    window.adminMapRawHotspotsLayer.clearLayers();
+    const MAX_ADMIN_RAW_DOTS = 250;
+    let rendered = 0;
 
-        // Highest hotspot risk in cluster
-        let maxHotspotRisk = 0;
-        constituentHotspots.forEach(h => {
-            if (h.risk_score && h.risk_score > maxHotspotRisk) maxHotspotRisk = h.risk_score;
-        });
-        if (maxHotspotRisk === 0 && c.risk_score) maxHotspotRisk = c.risk_score;
-        const roundedRisk = Math.round(maxHotspotRisk || 0);
-
-        let maxRiskClass = "low";
-        let maxTierLabel = "LOW";
-        if (roundedRisk > 70) {
-            maxRiskClass = "high";
-            maxTierLabel = "HIGH";
-        } else if (roundedRisk > 40) {
-            maxRiskClass = "med";
-            maxTierLabel = "MEDIUM";
-        }
-
-        // 1. DBSCAN Cluster Centroid Pin - Neutral Golden-Flame #D4A017 with C-${displayNum}
+    for (let idx = 0; idx < _adminFilteredClusters.length && rendered < MAX_ADMIN_RAW_DOTS; idx++) {
+        const c = _adminFilteredClusters[idx];
         const cLat = Number(c.centroid_lat ?? c.latitude ?? c.lat);
         const cLon = Number(c.centroid_lon ?? c.longitude ?? c.lon);
-        if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) return;
+        if (bounds && (!Number.isFinite(cLat) || !Number.isFinite(cLon) || !bounds.contains([cLat, cLon]))) continue;
 
-        const clusterMarker = L.marker([cLat, cLon], {
-            pane: 'thermalHotspotPane',
-            icon: L.divIcon({
-                className: 'hotspot-marker-wrap',
-                html: `
-                    <div class="hotspot-tactical-pin" title="Cluster C-${displayNum} (Neutral Gold #D4A017) | Constituent Hotspots: ${numConstituents}">
-                        <span class="hotspot-dot"></span>
-                        <span class="cluster-id-tag">C-${displayNum}</span>
-                    </div>
-                `,
-                iconSize: [44, 16],
-                iconAnchor: [4, 8]
-            })
-        });
-
-        clusterMarker.clusterId = c.id;
-        clusterMarker.displayId = displayNum;
-
-        const tempFormatted = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : (c.max_brightness_temp ? `${Math.round(c.max_brightness_temp - 273.15)}°C` : '62.4°C');
-        const distFormatted = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined)
-            ? `${Number(c.dist_to_nearest_industry_km).toFixed(1)} km`
-            : 'None';
-        const siteFormatted = c.nearest_industry_name || 'None';
-
-        clusterMarker.bindPopup(`
-            <div class="map-tactical-popup">
-                <div class="popup-title-bar" style="background: rgba(212, 160, 23, 0.2); border-bottom: 1px solid rgba(212, 160, 23, 0.4);">
-                    <span><i class="fa-solid fa-fire-flame-curved" style="color: #D4A017;"></i> Cluster C-${displayNum}</span>
-                    <span class="popup-risk-tag" style="background: rgba(212, 160, 23, 0.25); color: #FEF08A; border: 1px solid #D4A017;">${numConstituents} Hotspots</span>
-                </div>
-                <div class="popup-body">
-                    <div class="popup-row"><b>Cluster Identifier:</b> <span class="font-mono" style="color:#D4A017;">C-${displayNum}</span></div>
-                    <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E</span></div>
-                    <div class="popup-row"><b>Classification:</b> <span>${escapeHtml(c.predicted_class || c.classification || 'Thermal Anomaly')}</span></div>
-                    <div class="popup-row"><b>Hotspots in Cluster:</b> <span>${numConstituents}</span></div>
-                    <div class="popup-row"><b>Max Hotspot Risk:</b> <span class="popup-risk-tag ${maxRiskClass}">${maxTierLabel} (${roundedRisk}/100)</span></div>
-                    <div class="popup-row"><b>Max FRP:</b> <span>${c.max_frp || 0.0} MW</span></div>
-                    <div class="popup-row"><b>Max Temp:</b> <span>${tempFormatted}</span></div>
-                    <div class="popup-row"><b>Industrial Site:</b> <span>${escapeHtml(siteFormatted)}</span></div>
-                    <div class="popup-row"><b>Industrial Distance:</b> <span>${distFormatted}</span></div>
-                    <div class="popup-row"><b>Satellite:</b> <span style="color:#D4A017;">${escapeHtml(c.satellite_status || 'AVAILABLE')}</span></div>
-                    <div class="popup-actions" style="margin-top: 8px;">
-                        <button type="button" class="btn btn-primary btn-admin-popup-view-details" onclick="openAdminIncidentDetailsModal(${c.id})" style="background: var(--accent-red); border: none; padding: 6px 12px; font-size: 11px; border-radius: 4px; cursor: pointer; color: white;">
-                            <i class="fa-solid fa-circle-info"></i> View Incident Details
-                        </button>
-                    </div>
-                </div>
-            </div>
-        `, { className: 'custom-tactical-popup-wrap' });
-
-        markers.push(clusterMarker);
-
-        // 2. Individual Constituent FIRMS Hotspots - Genuine risk colours
-        constituentHotspots.forEach(h => {
+        const displayNum = c.display_id || c.cluster_number || c.id;
+        const constituentHotspots = c.hotspots || [];
+        for (let i = 0; i < constituentHotspots.length && rendered < MAX_ADMIN_RAW_DOTS; i++) {
+            const h = constituentHotspots[i];
             const hLat = Number(h.latitude ?? h.lat);
             const hLon = Number(h.longitude ?? h.lon);
-            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) return;
+            if (!Number.isFinite(hLat) || !Number.isFinite(hLon)) continue;
 
             const hScore = h.risk_score !== undefined && h.risk_score !== null ? Number(h.risk_score) : 0;
-            let hRiskClass = "risk-low";
-            let hColor = "#22C55E";
-            let hLevel = "LOW";
-            if (hScore > 70) {
-                hRiskClass = "risk-high";
-                hColor = "#EF4444";
-                hLevel = "HIGH";
-            } else if (hScore > 40) {
-                hRiskClass = "risk-med";
-                hColor = "#F97316";
-                hLevel = "MEDIUM";
-            }
+            let hRiskClass = "risk-low", hColor = "#22C55E", hLevel = "LOW";
+            if (hScore > 70) { hRiskClass = "risk-high"; hColor = "#EF4444"; hLevel = "HIGH"; }
+            else if (hScore > 40) { hRiskClass = "risk-med"; hColor = "#F97316"; hLevel = "MEDIUM"; }
 
-            const hMarker = L.marker([hLat, hLon], {
+            const dot = L.circleMarker([hLat, hLon], {
                 pane: 'thermalHotspotPane',
-                icon: L.divIcon({
-                    className: 'raw-hotspot-marker-wrap',
-                    html: `<div class="raw-hotspot-dot ${hRiskClass}" title="FIRMS Hotspot #${h.id} | Risk: ${hScore}/100 (${hLevel}) | FRP: ${h.frp} MW | Temp: ${h.brightness ? h.brightness + 'K' : 'UNAVAILABLE'} | Conf: ${h.confidence}%"></div>`,
-                    iconSize: [8, 8],
-                    iconAnchor: [4, 4]
-                })
+                renderer: window._adminRawCanvasRenderer || undefined,
+                radius: 4,
+                color: '#0f172a',
+                weight: 1,
+                fillColor: hColor,
+                fillOpacity: 0.9
             });
-
-            hMarker.bindPopup(`
+            dot.bindPopup(() => `
                 <div class="map-tactical-popup">
                     <div class="popup-title-bar ${hRiskClass.replace('risk-', '')}">
                         <span><i class="fa-solid fa-fire" style="color: ${hColor};"></i> Hotspot #${h.id}</span>
@@ -10400,7 +10399,7 @@ function renderAdminMapMarkers(incidents) {
                     </div>
                     <div class="popup-body">
                         <div class="popup-row"><b>Parent Cluster:</b> <span class="font-mono" style="color: #D4A017;">Cluster C-${displayNum}</span></div>
-                        <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${h.latitude.toFixed(4)}°N, ${h.longitude.toFixed(4)}°E</span></div>
+                        <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${hLat.toFixed(4)}°N, ${hLon.toFixed(4)}°E</span></div>
                         <div class="popup-row"><b>Individual Risk:</b> <span class="popup-risk-tag ${hRiskClass.replace('risk-', '')}">${hLevel} (${hScore}/100)</span></div>
                         <div class="popup-row"><b>FRP:</b> <span>${h.frp} MW</span></div>
                         <div class="popup-row"><b>Confidence:</b> <span>${h.confidence}%</span></div>
@@ -10412,15 +10411,140 @@ function renderAdminMapMarkers(incidents) {
                     </div>
                 </div>
             `, { className: 'custom-tactical-popup-wrap' });
+            window.adminMapRawHotspotsLayer.addLayer(dot);
+            rendered++;
+        }
+    }
+}
 
-            markers.push(hMarker);
+function renderAdminMapMarkers(incidents) {
+    if (!adminMapHotspotsLayer) return;
+    const renderToken = ++_activeAdminMapRenderToken;
+    adminMapHotspotsLayer.clearLayers();
+    _lastAdminRawSig = null;
+
+    const riskFilter = document.getElementById("admin-map-risk-filter")?.value || "ALL";
+
+    let filtered = incidents || [];
+    if (riskFilter === "CRITICAL") {
+        filtered = filtered.filter(c => (c.risk_score || 0) > 70);
+    } else if (riskFilter === "HIGH") {
+        filtered = filtered.filter(c => (c.risk_score || 0) > 50);
+    } else if (riskFilter === "MODERATE") {
+        filtered = filtered.filter(c => (c.risk_score || 0) <= 50);
+    }
+    _adminFilteredClusters = filtered;
+
+    const buildAdminCentroidMarker = (c) => {
+        normalizeClusterObject(c);
+        const cLat = Number(c.centroid_lat ?? c.latitude ?? c.lat);
+        const cLon = Number(c.centroid_lon ?? c.longitude ?? c.lon);
+        if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) return null;
+
+        const displayNum = c.display_id || c.cluster_number || c.id;
+        const constituentHotspots = c.hotspots || [];
+        const numConstituents = c.detection_count || constituentHotspots.length || 1;
+
+        let maxHotspotRisk = 0;
+        for (let i = 0; i < constituentHotspots.length; i++) {
+            const rs = constituentHotspots[i].risk_score;
+            if (rs && rs > maxHotspotRisk) maxHotspotRisk = rs;
+        }
+        if (maxHotspotRisk === 0 && c.risk_score) maxHotspotRisk = c.risk_score;
+        const roundedRisk = Math.round(maxHotspotRisk || 0);
+
+        let maxRiskClass = "low";
+        let maxTierLabel = "LOW";
+        if (roundedRisk > 70) { maxRiskClass = "high"; maxTierLabel = "HIGH"; }
+        else if (roundedRisk > 40) { maxRiskClass = "med"; maxTierLabel = "MEDIUM"; }
+
+        const clusterMarker = L.marker([cLat, cLon], {
+            pane: 'thermalHotspotPane',
+            icon: L.divIcon({
+                className: 'hotspot-marker-wrap',
+                html: `<div class="hotspot-tactical-pin" title="Cluster C-${displayNum} | Hotspots: ${numConstituents}"><span class="hotspot-dot"></span><span class="cluster-id-tag">C-${displayNum}</span></div>`,
+                iconSize: [44, 16],
+                iconAnchor: [4, 8]
+            })
         });
-    });
+        clusterMarker.clusterId = c.id;
+        clusterMarker.displayId = displayNum;
 
-    if (typeof adminMapHotspotsLayer.addLayers === 'function') {
-        adminMapHotspotsLayer.addLayers(markers);
+        clusterMarker.bindPopup(() => {
+            const tempFormatted = c.hotspot_max_temp_c ? `${c.hotspot_max_temp_c}°C` : (c.max_brightness_temp ? `${Math.round(c.max_brightness_temp - 273.15)}°C` : 'UNAVAILABLE');
+            const distFormatted = (c.dist_to_nearest_industry_km !== null && c.dist_to_nearest_industry_km !== undefined)
+                ? `${Number(c.dist_to_nearest_industry_km).toFixed(1)} km`
+                : 'None';
+            const siteFormatted = c.nearest_industry_name || 'None';
+            return `
+                <div class="map-tactical-popup">
+                    <div class="popup-title-bar" style="background: rgba(212, 160, 23, 0.2); border-bottom: 1px solid rgba(212, 160, 23, 0.4);">
+                        <span><i class="fa-solid fa-fire-flame-curved" style="color: #D4A017;"></i> Cluster C-${displayNum}</span>
+                        <span class="popup-risk-tag" style="background: rgba(212, 160, 23, 0.25); color: #FEF08A; border: 1px solid #D4A017;">${numConstituents} Hotspots</span>
+                    </div>
+                    <div class="popup-body">
+                        <div class="popup-row"><b>Cluster Identifier:</b> <span class="font-mono" style="color:#D4A017;">C-${displayNum}</span></div>
+                        <div class="popup-row"><b>Coordinates:</b> <span class="font-mono">${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E</span></div>
+                        <div class="popup-row"><b>Classification:</b> <span>${escapeHtml(c.predicted_class || c.classification || 'Thermal Anomaly')}</span></div>
+                        <div class="popup-row"><b>Hotspots in Cluster:</b> <span>${numConstituents}</span></div>
+                        <div class="popup-row"><b>Max Hotspot Risk:</b> <span class="popup-risk-tag ${maxRiskClass}">${maxTierLabel} (${roundedRisk}/100)</span></div>
+                        <div class="popup-row"><b>Max FRP:</b> <span>${c.max_frp || 0.0} MW</span></div>
+                        <div class="popup-row"><b>Max Temp:</b> <span>${tempFormatted}</span></div>
+                        <div class="popup-row"><b>Industrial Site:</b> <span>${escapeHtml(siteFormatted)}</span></div>
+                        <div class="popup-row"><b>Industrial Distance:</b> <span>${distFormatted}</span></div>
+                        <div class="popup-row"><b>Satellite:</b> <span style="color:#D4A017;">${escapeHtml(c.satellite_status || 'AVAILABLE')}</span></div>
+                        <div class="popup-actions" style="margin-top: 8px;">
+                            <button type="button" class="btn btn-primary btn-admin-popup-view-details" onclick="openAdminIncidentDetailsModal(${c.id})" style="background: var(--accent-red); border: none; padding: 6px 12px; font-size: 11px; border-radius: 4px; cursor: pointer; color: white;">
+                                <i class="fa-solid fa-circle-info"></i> View Incident Details
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }, { className: 'custom-tactical-popup-wrap' });
+
+        return clusterMarker;
+    };
+
+    const addAdminBatch = (batch) => {
+        if (!adminMapHotspotsLayer || batch.length === 0) return;
+        if (typeof adminMapHotspotsLayer.addLayers === 'function') {
+            adminMapHotspotsLayer.addLayers(batch);
+        } else {
+            for (let i = 0; i < batch.length; i++) adminMapHotspotsLayer.addLayer(batch[i]);
+        }
+    };
+
+    const INITIAL_PINS = Math.min(350, filtered.length);
+    const firstBatch = [];
+    for (let i = 0; i < INITIAL_PINS; i++) {
+        const cm = buildAdminCentroidMarker(filtered[i]);
+        if (cm) firstBatch.push(cm);
+    }
+    addAdminBatch(firstBatch);
+
+    let cursor = INITIAL_PINS;
+    const runChunk = () => {
+        if (renderToken !== _activeAdminMapRenderToken) return;
+        const batch = [];
+        const end = Math.min(cursor + 450, filtered.length);
+        for (let i = cursor; i < end; i++) {
+            const cm = buildAdminCentroidMarker(filtered[i]);
+            if (cm) batch.push(cm);
+        }
+        addAdminBatch(batch);
+        cursor = end;
+        if (cursor < filtered.length) {
+            setTimeout(runChunk, 0);
+        } else {
+            _renderAdminVisibleRawDots(true);
+        }
+    };
+
+    if (cursor < filtered.length) {
+        setTimeout(runChunk, 0);
     } else {
-        markers.forEach(m => adminMapHotspotsLayer.addLayer(m));
+        _renderAdminVisibleRawDots(true);
     }
 }
 
@@ -10429,60 +10553,9 @@ function renderAdminFacilityMarkers(facilities) {
     adminMapFacilitiesLayer.clearLayers();
 
     const markers = [];
-    facilities.forEach(f => {
-        const safeName = (f.name || 'Industrial Facility').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
-        const marker = L.marker([f.latitude, f.longitude], {
-            pane: 'osmFacilityPane',
-            icon: L.divIcon({
-                className: 'osm-facility-div-wrap',
-                html: `<div class="osm-factory-marker" data-osm-id="${f.osm_id || ''}"><i class="fa-solid fa-industry"></i></div>`,
-                iconSize: [14, 14],
-                iconAnchor: [7, 7]
-            })
-        });
-
-        // Hover tooltip: shows "Industrial Facility" + facility name
-        marker.bindTooltip(`
-            <div class="osm-facility-hover-tip">
-                <div class="tip-type">Industrial Facility</div>
-                <div class="tip-name">${safeName}</div>
-            </div>
-        `, {
-            direction: 'top',
-            offset: [0, -6],
-            className: 'custom-facility-tooltip',
-            opacity: 1
-        });
-
-        marker.bindPopup(`
-            <div class="map-tactical-popup">
-                <div class="popup-title-bar osm">
-                    <span><i class="fa-solid fa-industry"></i> Industrial Facility</span>
-                    <span class="popup-osm-tag">OSM Verified</span>
-                </div>
-                <div class="popup-body">
-                    <div class="popup-row"><b>Facility:</b> <span>${safeName}</span></div>
-                    <div class="popup-row"><b>Type:</b> <span>${escapeHtml(f.facility_type || 'Industrial Area')}</span></div>
-                    <div class="popup-row"><b>OSM ID:</b> <span class="font-mono">${escapeHtml(f.osm_id || 'N/A')}</span></div>
-                    <div class="popup-row"><b>Location:</b> <span class="font-mono">${f.latitude.toFixed(3)}°N, ${f.longitude.toFixed(3)}°E</span></div>
-                </div>
-            </div>
-        `, { className: 'custom-tactical-popup-wrap' });
-
-        // Click outline highlight
-        marker.on('click', () => {
-            document.querySelectorAll('.osm-factory-marker.selected').forEach(el => el.classList.remove('selected'));
-            const el = marker.getElement()?.querySelector('.osm-factory-marker');
-            if (el) el.classList.add('selected');
-        });
-
-        marker.on('popupclose', () => {
-            const el = marker.getElement()?.querySelector('.osm-factory-marker');
-            if (el) el.classList.remove('selected');
-        });
-
-        markers.push(marker);
-    });
+    for (let i = 0; i < facilities.length; i++) {
+        markers.push(_createFacilityMarker(facilities[i]));
+    }
 
     if (typeof adminMapFacilitiesLayer.addLayers === 'function') {
         adminMapFacilitiesLayer.addLayers(markers);
@@ -11578,70 +11651,159 @@ async function loadGovernmentDashboard(isManual = false) {
     }
 }
 
-function renderGovIncidentsTable() {
-    const tbody = document.getElementById("gov-incidents-tbody");
-    if (!tbody) return;
+function _getGovPriorityClass(priority) {
+    if (priority === 'CRITICAL') return 'badge-priority-critical';
+    if (priority === 'HIGH') return 'badge-priority-high';
+    if (priority === 'MEDIUM') return 'badge-priority-medium';
+    return 'badge-priority-low';
+}
 
-    let filtered = govIncidents;
+function _getGovStatusMeta(status) {
+    if (status === "ACKNOWLEDGED") return { cls: "badge-gov-ack", icon: "fa-check-double" };
+    if (status === "DISPATCHED") return { cls: "badge-gov-dispatch", icon: "fa-truck-medical" };
+    if (status === "RESOLVED") return { cls: "badge-gov-resolved", icon: "fa-circle-check" };
+    return { cls: "badge-gov-unack", icon: "fa-bell" };
+}
 
-    // Apply Status / Priority Filter
-    if (currentGovFilter === "UNACKNOWLEDGED") {
+function _filterGovIncidentsList(incidents, filterStatus, searchQuery) {
+    let filtered = incidents || [];
+    if (filterStatus === "UNACKNOWLEDGED") {
         filtered = filtered.filter(i => i.government_status === "UNACKNOWLEDGED");
-    } else if (currentGovFilter === "DISPATCHED") {
+    } else if (filterStatus === "DISPATCHED") {
         filtered = filtered.filter(i => i.government_status === "DISPATCHED");
-    } else if (currentGovFilter === "RESOLVED") {
+    } else if (filterStatus === "RESOLVED") {
         filtered = filtered.filter(i => i.government_status === "RESOLVED");
-    } else if (currentGovFilter === "CRITICAL") {
+    } else if (filterStatus === "CRITICAL") {
         filtered = filtered.filter(i => i.priority === "CRITICAL" || i.priority === "HIGH");
     }
 
-    // Apply Search Query (Including coordinates, facility, state, display id)
-    if (govSearchQuery) {
-        filtered = filtered.filter(i => 
-            `#${i.display_id}`.toLowerCase().includes(govSearchQuery) ||
-            `incident #${i.display_id}`.toLowerCase().includes(govSearchQuery) ||
-            String(i.id).includes(govSearchQuery) ||
-            (i.nearest_industry_name && i.nearest_industry_name.toLowerCase().includes(govSearchQuery)) ||
-            (i.predicted_class && i.predicted_class.toLowerCase().includes(govSearchQuery)) ||
-            (i.priority && i.priority.toLowerCase().includes(govSearchQuery)) ||
-            (i.government_status && i.government_status.toLowerCase().includes(govSearchQuery)) ||
-            (i.centroid_lat && String(i.centroid_lat).includes(govSearchQuery)) ||
-            (i.centroid_lon && String(i.centroid_lon).includes(govSearchQuery)) ||
-            (i.centroid_lat && i.centroid_lat.toFixed(4).includes(govSearchQuery)) ||
-            (i.centroid_lon && i.centroid_lon.toFixed(4).includes(govSearchQuery))
+    if (searchQuery) {
+        filtered = filtered.filter(i =>
+            `#${i.display_id}`.toLowerCase().includes(searchQuery) ||
+            `incident #${i.display_id}`.toLowerCase().includes(searchQuery) ||
+            String(i.id).includes(searchQuery) ||
+            (i.nearest_industry_name && i.nearest_industry_name.toLowerCase().includes(searchQuery)) ||
+            (i.predicted_class && i.predicted_class.toLowerCase().includes(searchQuery)) ||
+            (i.priority && i.priority.toLowerCase().includes(searchQuery)) ||
+            (i.government_status && i.government_status.toLowerCase().includes(searchQuery)) ||
+            (i.centroid_lat && String(i.centroid_lat).includes(searchQuery)) ||
+            (i.centroid_lon && String(i.centroid_lon).includes(searchQuery)) ||
+            (i.centroid_lat && Number(i.centroid_lat).toFixed(4).includes(searchQuery)) ||
+            (i.centroid_lon && Number(i.centroid_lon).toFixed(4).includes(searchQuery))
         );
     }
+    return filtered;
+}
+
+function _renderGovPaginationControls(containerEl, totalItems, currentPage, pageSize, onPageChange) {
+    if (!containerEl) return;
+    if (!totalItems || totalItems <= 0) {
+        containerEl.style.display = "none";
+        containerEl.innerHTML = "";
+        return;
+    }
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    const safePage = Math.min(Math.max(1, currentPage), totalPages);
+    const startIdx = (safePage - 1) * pageSize + 1;
+    const endIdx = Math.min(safePage * pageSize, totalItems);
+
+    containerEl.style.display = "flex";
+    containerEl.innerHTML = `
+        <span>Page ${safePage} of ${totalPages} (${startIdx}-${endIdx} of ${totalItems})</span>
+        <div class="gov-pagination-controls">
+            <button type="button" class="gov-page-btn" data-page-nav="first" ${safePage <= 1 ? "disabled" : ""}>First</button>
+            <button type="button" class="gov-page-btn" data-page-nav="prev" ${safePage <= 1 ? "disabled" : ""}>Prev</button>
+            <button type="button" class="gov-page-btn" data-page-nav="next" ${safePage >= totalPages ? "disabled" : ""}>Next</button>
+            <button type="button" class="gov-page-btn" data-page-nav="last" ${safePage >= totalPages ? "disabled" : ""}>Last</button>
+        </div>
+    `;
+    containerEl.querySelectorAll("button[data-page-nav]").forEach(btn => {
+        btn.addEventListener("click", () => {
+            const action = btn.getAttribute("data-page-nav");
+            let next = safePage;
+            if (action === "first") next = 1;
+            else if (action === "prev") next = Math.max(1, safePage - 1);
+            else if (action === "next") next = Math.min(totalPages, safePage + 1);
+            else if (action === "last") next = totalPages;
+            if (next !== safePage && typeof onPageChange === "function") {
+                onPageChange(next);
+            }
+        });
+    });
+}
+
+function _populateGovIncidentSelect(selectEl, incidents, activeId, includeStatus = false) {
+    if (!selectEl || !incidents || incidents.length === 0) return;
+    const capped = incidents.slice(0, 250);
+    if (activeId && !capped.some(i => i.id === Number(activeId))) {
+        const selected = incidents.find(i => i.id === Number(activeId));
+        if (selected) capped.unshift(selected);
+    }
+    selectEl.innerHTML = capped.map(i => `
+        <option value="${i.id}" ${Number(activeId) === i.id ? 'selected' : ''}>
+            #${i.display_id} - ${i.nearest_industry_name} (${i.priority}${includeStatus ? ' - ' + i.government_status : ''})
+        </option>
+    `).join('');
+}
+
+function renderGovIncidentsTable(options = {}) {
+    const tbody = document.getElementById("gov-incidents-tbody");
+    if (!tbody) return;
+
+    const filtered = _filterGovIncidentsList(govIncidents, currentGovFilter, govSearchQuery);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / GOV_INCIDENTS_PAGE_SIZE));
+
+    if (options.ensureSelectedVisible && selectedGovIncidentId) {
+        const selIdx = filtered.findIndex(x => x.id === selectedGovIncidentId);
+        if (selIdx >= 0) {
+            govMainPage = Math.floor(selIdx / GOV_INCIDENTS_PAGE_SIZE) + 1;
+        }
+    }
+    govMainPage = Math.min(Math.max(1, govMainPage), totalPages);
+
+    const startOffset = (govMainPage - 1) * GOV_INCIDENTS_PAGE_SIZE;
+    const pageItems = filtered.slice(startOffset, startOffset + GOV_INCIDENTS_PAGE_SIZE);
 
     const badgeEl = document.getElementById("gov-incidents-count-badge");
-    if (badgeEl) badgeEl.innerText = `Showing ${filtered.length} of ${govIncidents.length} incidents`;
+    if (badgeEl) {
+        if (filtered.length === 0) {
+            badgeEl.innerText = `Showing 0 of ${govIncidents.length} incidents`;
+        } else {
+            const startNum = startOffset + 1;
+            const endNum = startOffset + pageItems.length;
+            badgeEl.innerText = `Showing ${startNum}-${endNum} of ${filtered.length} (${govIncidents.length} total)`;
+        }
+    }
+
+    const pagEl = document.getElementById("gov-incidents-pagination");
+    _renderGovPaginationControls(pagEl, filtered.length, govMainPage, GOV_INCIDENTS_PAGE_SIZE, (nextPage) => {
+        govMainPage = nextPage;
+        renderGovIncidentsTable();
+    });
 
     if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="5" style="padding: 24px; text-align: center; color: var(--text-muted);">No incidents match the active filter or search query.</td></tr>`;
         return;
     }
 
-    tbody.innerHTML = filtered.map(i => {
-        const priorityClass = i.priority === 'CRITICAL' ? 'badge-priority-critical' : (i.priority === 'HIGH' ? 'badge-priority-high' : (i.priority === 'MEDIUM' ? 'badge-priority-medium' : 'badge-priority-low'));
-        
-        let statusClass = "badge-gov-unack";
-        let statusIcon = "fa-bell";
-        if (i.government_status === "ACKNOWLEDGED") { statusClass = "badge-gov-ack"; statusIcon = "fa-check-double"; }
-        else if (i.government_status === "DISPATCHED") { statusClass = "badge-gov-dispatch"; statusIcon = "fa-truck-medical"; }
-        else if (i.government_status === "RESOLVED") { statusClass = "badge-gov-resolved"; statusIcon = "fa-circle-check"; }
-
+    tbody.innerHTML = pageItems.map(i => {
+        const priorityClass = _getGovPriorityClass(i.priority);
+        const stMeta = _getGovStatusMeta(i.government_status);
         const isSelected = selectedGovIncidentId && selectedGovIncidentId === i.id;
+        const cLat = Number(i.centroid_lat || 0);
+        const cLon = Number(i.centroid_lon || 0);
 
         return `
             <tr class="gov-incident-row ${isSelected ? 'active-gov-row' : ''}" data-cluster-id="${i.id}">
                 <td style="padding: 8px 6px; font-weight: 800; color: #fff; white-space: nowrap;">#${i.display_id}</td>
                 <td style="padding: 8px 6px; text-align: center; white-space: nowrap;"><span class="${priorityClass}">${i.priority}</span></td>
                 <td style="padding: 8px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                    <div style="font-weight: 600; color: var(--text-primary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${i.nearest_industry_name} • ${i.max_frp} MW • ${i.centroid_lat.toFixed(4)}°N, ${i.centroid_lon.toFixed(4)}°E">
-                        ${i.nearest_industry_name} <span style="color: #fbbf24; font-weight: 700; font-size: 11px;">• ${i.max_frp} MW</span> <span style="font-size: 10.5px; color: var(--text-muted); font-family: monospace;">(${i.centroid_lat.toFixed(3)}°N, ${i.centroid_lon.toFixed(3)}°E)</span>
+                    <div style="font-weight: 600; color: var(--text-primary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${i.nearest_industry_name} • ${i.max_frp} MW • ${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E">
+                        ${i.nearest_industry_name} <span style="color: #fbbf24; font-weight: 700; font-size: 11px;">• ${i.max_frp} MW</span> <span style="font-size: 10.5px; color: var(--text-muted); font-family: monospace;">(${cLat.toFixed(3)}°N, ${cLon.toFixed(3)}°E)</span>
                     </div>
                 </td>
                 <td style="padding: 8px 6px; text-align: center; white-space: nowrap;">
-                    <span class="${statusClass}"><i class="fa-solid ${statusIcon}"></i> ${i.government_status}</span>
+                    <span class="${stMeta.cls}"><i class="fa-solid ${stMeta.icon}"></i> ${i.government_status}</span>
                 </td>
                 <td style="padding: 8px 6px; text-align: right; white-space: nowrap;">
                     <button type="button" onclick="openGovDrawer(${i.id})" class="btn-gov-manage">
@@ -11983,57 +12145,50 @@ function renderGovLiveIncidentsTable() {
     const tbody = document.getElementById("gov-live-table-tbody");
     if (!tbody) return;
 
-    let filtered = govIncidents;
-
-    if (currentGovLiveFilter === "CRITICAL") {
-        filtered = filtered.filter(i => i.priority === "CRITICAL" || i.priority === "HIGH");
-    } else if (currentGovLiveFilter === "UNACKNOWLEDGED") {
-        filtered = filtered.filter(i => i.government_status === "UNACKNOWLEDGED");
-    } else if (currentGovLiveFilter === "DISPATCHED") {
-        filtered = filtered.filter(i => i.government_status === "DISPATCHED");
-    } else if (currentGovLiveFilter === "RESOLVED") {
-        filtered = filtered.filter(i => i.government_status === "RESOLVED");
-    }
-
-    if (govLiveSearchQuery) {
-        filtered = filtered.filter(i => 
-            `#${i.display_id}`.toLowerCase().includes(govLiveSearchQuery) ||
-            String(i.id).includes(govLiveSearchQuery) ||
-            (i.nearest_industry_name && i.nearest_industry_name.toLowerCase().includes(govLiveSearchQuery)) ||
-            (i.predicted_class && i.predicted_class.toLowerCase().includes(govLiveSearchQuery)) ||
-            (i.priority && i.priority.toLowerCase().includes(govLiveSearchQuery)) ||
-            (i.government_status && i.government_status.toLowerCase().includes(govLiveSearchQuery))
-        );
-    }
+    const filtered = _filterGovIncidentsList(govIncidents, currentGovLiveFilter, govLiveSearchQuery);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / GOV_INCIDENTS_PAGE_SIZE));
+    govLivePage = Math.min(Math.max(1, govLivePage), totalPages);
+    const startOffset = (govLivePage - 1) * GOV_INCIDENTS_PAGE_SIZE;
+    const pageItems = filtered.slice(startOffset, startOffset + GOV_INCIDENTS_PAGE_SIZE);
 
     const badge = document.getElementById("gov-live-count-badge");
-    if (badge) badge.innerText = `Showing ${filtered.length} of ${govIncidents.length} incidents`;
+    if (badge) {
+        if (filtered.length === 0) {
+            badge.innerText = `Showing 0 of ${govIncidents.length} incidents`;
+        } else {
+            badge.innerText = `Showing ${startOffset + 1}-${startOffset + pageItems.length} of ${filtered.length} (${govIncidents.length} total)`;
+        }
+    }
+
+    const pagEl = document.getElementById("gov-live-pagination");
+    _renderGovPaginationControls(pagEl, filtered.length, govLivePage, GOV_INCIDENTS_PAGE_SIZE, (nextPage) => {
+        govLivePage = nextPage;
+        renderGovLiveIncidentsTable();
+    });
 
     if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="7" style="padding: 24px; text-align: center; color: var(--text-muted);">No live incidents match current criteria.</td></tr>`;
         return;
     }
 
-    tbody.innerHTML = filtered.map(i => {
-        const priorityClass = i.priority === 'CRITICAL' ? 'badge-priority-critical' : (i.priority === 'HIGH' ? 'badge-priority-high' : (i.priority === 'MEDIUM' ? 'badge-priority-medium' : 'badge-priority-low'));
-        let statusClass = "badge-gov-unack";
-        let statusIcon = "fa-bell";
-        if (i.government_status === "ACKNOWLEDGED") { statusClass = "badge-gov-ack"; statusIcon = "fa-check-double"; }
-        else if (i.government_status === "DISPATCHED") { statusClass = "badge-gov-dispatch"; statusIcon = "fa-truck-medical"; }
-        else if (i.government_status === "RESOLVED") { statusClass = "badge-gov-resolved"; statusIcon = "fa-circle-check"; }
+    tbody.innerHTML = pageItems.map(i => {
+        const priorityClass = _getGovPriorityClass(i.priority);
+        const stMeta = _getGovStatusMeta(i.government_status);
+        const cLat = Number(i.centroid_lat || 0);
+        const cLon = Number(i.centroid_lon || 0);
 
         return `
             <tr>
                 <td style="padding: 10px 8px; font-weight: 800; color: #fff; white-space: nowrap;">#${i.display_id}</td>
                 <td style="padding: 10px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                    <div style="font-weight: 600; color: var(--text-primary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${i.nearest_industry_name} (${i.centroid_lat.toFixed(4)}°N, ${i.centroid_lon.toFixed(4)}°E)">
-                        ${i.nearest_industry_name} <span style="font-size: 11px; color: var(--text-muted); font-family: monospace; font-weight: 400;">(${i.centroid_lat.toFixed(3)}°N, ${i.centroid_lon.toFixed(3)}°E)</span>
+                    <div style="font-weight: 600; color: var(--text-primary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${i.nearest_industry_name} (${cLat.toFixed(4)}°N, ${cLon.toFixed(4)}°E)">
+                        ${i.nearest_industry_name} <span style="font-size: 11px; color: var(--text-muted); font-family: monospace; font-weight: 400;">(${cLat.toFixed(3)}°N, ${cLon.toFixed(3)}°E)</span>
                     </div>
                 </td>
                 <td style="padding: 10px 8px; text-align: center; font-weight: 700; color: #fbbf24; white-space: nowrap;">${i.max_frp}</td>
                 <td style="padding: 10px 8px; text-align: center; font-weight: 700; color: ${i.risk_score > 70 ? '#f87171' : (i.risk_score > 40 ? '#fbbf24' : '#34d399')}; white-space: nowrap;">${i.risk_score}</td>
                 <td style="padding: 10px 8px; text-align: center; white-space: nowrap;"><span class="${priorityClass}">${i.priority}</span></td>
-                <td style="padding: 10px 8px; text-align: center; white-space: nowrap;"><span class="${statusClass}"><i class="fa-solid ${statusIcon}"></i> ${i.government_status}</span></td>
+                <td style="padding: 10px 8px; text-align: center; white-space: nowrap;"><span class="${stMeta.cls}"><i class="fa-solid ${stMeta.icon}"></i> ${i.government_status}</span></td>
                 <td style="padding: 10px 8px; text-align: right; white-space: nowrap;">
                     <div style="display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; white-space: nowrap;">
                         ${i.government_status === 'UNACKNOWLEDGED' ? `<button type="button" onclick="handleGovQuickActionById(${i.id}, 'ACKNOWLEDGED')" class="btn-gov-quick-action ack" title="Quick Acknowledge"><i class="fa-solid fa-check"></i> Ack</button>` : ''}
@@ -12056,11 +12211,7 @@ async function loadGovIncidentInvestigation(preferredClusterId = null) {
     if (!select) return;
 
     if (govIncidents && govIncidents.length > 0) {
-        select.innerHTML = govIncidents.map(i => `
-            <option value="${i.id}" ${(preferredClusterId && preferredClusterId === i.id) || (!preferredClusterId && selectedGovIncidentId === i.id) ? 'selected' : ''}>
-                #${i.display_id} - ${i.nearest_industry_name} (${i.priority})
-            </option>
-        `).join('');
+        _populateGovIncidentSelect(select, govIncidents, preferredClusterId || selectedGovIncidentId, false);
     }
 
     const targetId = preferredClusterId || selectedGovIncidentId || (select && select.value ? Number(select.value) : (govIncidents && govIncidents[0] ? govIncidents[0].id : null));
@@ -12181,14 +12332,10 @@ async function loadGovDispatchManagement() {
         console.error("Failed to load audit history:", err);
     }
 
-    // Populate Target Incident Select
+    // Populate Target Incident Select (bounded for DOM speed, keeping selected incident included)
     const incSelect = document.getElementById("gov-dispatch-incident-select");
     if (incSelect) {
-        incSelect.innerHTML = govIncidents.map(i => `
-            <option value="${i.id}" ${selectedGovIncidentId === i.id ? 'selected' : ''}>
-                #${i.display_id} - ${i.nearest_industry_name} (${i.priority} - ${i.government_status})
-            </option>
-        `).join('');
+        _populateGovIncidentSelect(incSelect, govIncidents, selectedGovIncidentId, true);
     }
 
     // Update KPI counters
@@ -12915,6 +13062,7 @@ function initGovernmentListeners() {
                 document.querySelectorAll(".gov-filter-btn[data-filter]").forEach(b => b.classList.remove("active"));
                 btn.classList.add("active");
                 currentGovFilter = btn.getAttribute("data-filter");
+                govMainPage = 1;
                 renderGovIncidentsTable();
             });
         }
@@ -12925,6 +13073,7 @@ function initGovernmentListeners() {
         govSearchInput._bound = true;
         govSearchInput.addEventListener("input", (e) => {
             govSearchQuery = e.target.value.toLowerCase().trim();
+            govMainPage = 1;
             renderGovIncidentsTable();
         });
     }
@@ -13067,6 +13216,7 @@ function initGovernmentListeners() {
                 document.querySelectorAll(".gov-filter-btn[data-live-filter]").forEach(b => b.classList.remove("active"));
                 btn.classList.add("active");
                 currentGovLiveFilter = btn.getAttribute("data-live-filter");
+                govLivePage = 1;
                 renderGovLiveIncidentsTable();
             });
         }
@@ -13077,6 +13227,7 @@ function initGovernmentListeners() {
         liveSearchInput._bound = true;
         liveSearchInput.addEventListener("input", (e) => {
             govLiveSearchQuery = e.target.value.toLowerCase().trim();
+            govLivePage = 1;
             renderGovLiveIncidentsTable();
         });
     }
