@@ -619,8 +619,12 @@
                                             <p class="incident-subtitle" id="drawer-class" style="font-weight: 700; font-size: 13px; color: var(--accent-blue);">Classification: Pending</p>
                                         </div>
 
-                                        <!-- Investigation Action Bar (Satellite Inspection, Satellite Verification, 3D View) -->
+                                        <!-- Investigation Action Bar (Investigate Anomaly, Satellite Inspection, Satellite Verification, 3D View) -->
                                         <div class="drawer-investigation-action-bar">
+                                            <button id="btn-drawer-investigate" class="btn-drawer-action btn-drawer-investigate" type="button" title="Open Industrial Incident Investigation Assistant">
+                                                <i class="fa-solid fa-magnifying-glass-chart"></i>
+                                                <span>Investigate Anomaly</span>
+                                            </button>
                                             <button id="btn-drawer-satellite-inspect" class="btn-drawer-action btn-drawer-satellite-inspect" type="button" title="Explore Satellite Imagery & Scenes">
                                                 <i class="fa-solid fa-satellite"></i>
                                                 <span>Satellite Inspection</span>
@@ -5518,6 +5522,103 @@
             </div>
         </div>
     </div>
+
+    <!-- Non-Blocking Industrial Incident Investigation Assistant Panel -->
+    <aside id="incident-investigation-panel" class="inv-assistant-panel hidden" role="region" aria-labelledby="inv-panel-title">
+        <div class="inv-assistant-header">
+            <div class="inv-assistant-title-wrap">
+                <div class="inv-assistant-icon">
+                    <i class="fa-solid fa-magnifying-glass-chart"></i>
+                </div>
+                <div style="min-width: 0;">
+                    <h3 id="inv-panel-title" class="inv-assistant-title">Incident Investigation Assistant</h3>
+                    <p id="inv-panel-subtitle" class="inv-assistant-subtitle">Select a cluster to inspect evidence</p>
+                </div>
+            </div>
+            <div class="inv-assistant-header-actions">
+                <span id="inv-panel-risk-badge" class="risk-tag">--</span>
+                <button type="button" id="btn-inv-refresh" class="inv-icon-btn" title="Refresh investigation data" aria-label="Refresh investigation">
+                    <i class="fa-solid fa-rotate-right"></i>
+                </button>
+                <button type="button" id="btn-inv-close" class="inv-icon-btn inv-close-btn" title="Close Investigation Panel (Esc)" aria-label="Close Investigation Panel">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+        </div>
+
+        <div id="inv-loading-state" class="inv-status-banner loading" style="display: none;">
+            <i class="fa-solid fa-circle-notch fa-spin"></i>
+            <span>Retrieving verified cluster evidence, risk breakdown, and facility context...</span>
+        </div>
+
+        <div id="inv-error-state" class="inv-status-banner error" style="display: none;">
+            <div style="display: flex; align-items: center; gap: 8px; flex: 1;">
+                <i class="fa-solid fa-triangle-exclamation"></i>
+                <span id="inv-error-msg">Unable to load investigation details.</span>
+            </div>
+            <button type="button" id="btn-inv-retry" class="inv-retry-btn">Retry</button>
+        </div>
+
+        <div id="inv-panel-body" class="inv-assistant-body">
+            <!-- A. Satellite Evidence -->
+            <section class="inv-card" aria-labelledby="inv-sec-evidence">
+                <div class="inv-card-head">
+                    <span class="inv-sec-tag">A</span>
+                    <h4 id="inv-sec-evidence">Satellite Evidence</h4>
+                    <span id="inv-ev-source-badge" class="inv-pill-meta">NASA FIRMS</span>
+                </div>
+                <div id="inv-sat-evidence-content" class="inv-card-body">
+                    <p class="inv-empty-hint">No investigation loaded.</p>
+                </div>
+            </section>
+
+            <!-- B. Risk Score Explanation -->
+            <section class="inv-card" aria-labelledby="inv-sec-risk">
+                <div class="inv-card-head">
+                    <span class="inv-sec-tag">B</span>
+                    <h4 id="inv-sec-risk">Risk Score Explanation</h4>
+                    <span id="inv-risk-method-badge" class="inv-pill-meta">Rule Engine</span>
+                </div>
+                <div id="inv-risk-explanation-content" class="inv-card-body">
+                    <p class="inv-empty-hint">No risk explanation loaded.</p>
+                </div>
+            </section>
+
+            <!-- C. Industrial Proximity Analysis -->
+            <section class="inv-card" aria-labelledby="inv-sec-proximity">
+                <div class="inv-card-head">
+                    <span class="inv-sec-tag">C</span>
+                    <h4 id="inv-sec-proximity">Industrial Proximity Analysis</h4>
+                    <span class="inv-pill-meta">OpenStreetMap</span>
+                </div>
+                <div id="inv-proximity-content" class="inv-card-body">
+                    <p class="inv-empty-hint">No proximity analysis loaded.</p>
+                </div>
+            </section>
+
+            <!-- D. Investigation Recommendations -->
+            <section class="inv-card" aria-labelledby="inv-sec-recs">
+                <div class="inv-card-head">
+                    <span class="inv-sec-tag">D</span>
+                    <h4 id="inv-sec-recs">Investigation Recommendations</h4>
+                </div>
+                <div id="inv-recommendations-content" class="inv-card-body">
+                    <p class="inv-empty-hint">No recommendations loaded.</p>
+                </div>
+            </section>
+
+            <!-- E. Investigation Summary -->
+            <section class="inv-card inv-summary-card" aria-labelledby="inv-sec-summary">
+                <div class="inv-card-head">
+                    <span class="inv-sec-tag">E</span>
+                    <h4 id="inv-sec-summary">Investigation Summary</h4>
+                </div>
+                <div id="inv-summary-content" class="inv-card-body">
+                    <p class="inv-empty-hint">No summary loaded.</p>
+                </div>
+            </section>
+        </div>
+    </aside>
 
         <!-- Modal 4: Edit User Modal (Details, Role, Status, Password) -->
         <div id="admin-edit-user-modal" class="admin-modal-backdrop hidden">

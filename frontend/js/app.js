@@ -4051,6 +4051,9 @@ function _buildClusterPopupHtml(c, displayNum, cLat, cLon, numConstituents, maxH
                 <div class="popup-row"><b>Industrial Distance:</b> <span>${distFormatted}</span></div>
                 <div class="popup-row"><b>Satellite:</b> <span style="color:#D4A017;">${c.satellite_status}</span></div>
                 <div class="popup-actions">
+                    <button type="button" class="btn-popup-investigate" data-cluster-id="${c.id}" onclick="openInvestigationPanel(${c.id})">
+                        <i class="fa-solid fa-magnifying-glass-chart"></i> Investigate
+                    </button>
                     <button type="button" class="btn-popup-evidence" data-cluster-id="${c.id}" onclick="openSatelliteEvidenceModal(${c.id}, null)">
                         <i class="fa-solid fa-file-shield"></i> Satellite Verification
                     </button>
@@ -4720,6 +4723,10 @@ function selectHotspotTarget(clusterId, hotspotId) {
             btnDrawerEv.setAttribute("onclick", `openSatelliteEvidenceModal(${cObj.id}, null)`);
         }
     }
+    const btnDrawerInv = document.getElementById("btn-drawer-investigate");
+    if (btnDrawerInv) {
+        btnDrawerInv.setAttribute("data-cluster-id", cObj.id);
+    }
 
     // Highlight selected constituent hotspot in drawer list
     document.querySelectorAll(".constituent-hotspot-row").forEach(r => {
@@ -4767,6 +4774,10 @@ async function openDrawer(clusterId, hotspotId = null) {
             btnDrawerEv.removeAttribute("data-hotspot-id");
             btnDrawerEv.setAttribute("onclick", `openSatelliteEvidenceModal(${cObj.id}, null)`);
         }
+    }
+    const btnDrawerInv = document.getElementById("btn-drawer-investigate");
+    if (btnDrawerInv) {
+        btnDrawerInv.setAttribute("data-cluster-id", cObj.id);
     }
 
     const rightPanel = document.querySelector(".right-panel");
@@ -5607,10 +5618,354 @@ function openSatelliteInspection(clusterOrId = null) {
     }, 150);
 }
 
+// --- INDUSTRIAL INCIDENT INVESTIGATION ASSISTANT CONTROLLER ---
+const _investigationCache = new Map();
+const _investigationInFlight = new Map();
+let _investigationAbortController = null;
+let _activeInvestigationClusterId = null;
+let _lastInvClickKey = null;
+let _lastInvClickAt = 0;
+
+function _formatInvVal(val, suffix = "") {
+    if (val === null || val === undefined || val === "") return "Unavailable";
+    return `${val}${suffix}`;
+}
+
+function renderInvestigationError(message, clusterId = null) {
+    const loadingEl = document.getElementById("inv-loading-state");
+    const errEl = document.getElementById("inv-error-state");
+    const errMsgEl = document.getElementById("inv-error-msg");
+    if (loadingEl) loadingEl.style.display = "none";
+    if (errEl) {
+        errEl.style.display = "flex";
+        errEl.setAttribute("data-retry-cluster-id", clusterId || "");
+    }
+    if (errMsgEl) errMsgEl.textContent = message || "Unable to load investigation details.";
+}
+
+function renderInvestigationPanelPayload(data) {
+    if (!data) return;
+    const loadingEl = document.getElementById("inv-loading-state");
+    const errEl = document.getElementById("inv-error-state");
+    if (loadingEl) loadingEl.style.display = "none";
+    if (errEl) errEl.style.display = "none";
+
+    const satEv = data.satellite_evidence || {};
+    const cs = satEv.cluster_summary || {};
+    const sec = satEv.secondary_satellite_verification || {};
+    const detections = Array.isArray(satEv.individual_detections) ? satEv.individual_detections : [];
+    const risk = data.risk_explanation || {};
+    const prox = data.industrial_proximity || {};
+    const recs = Array.isArray(data.recommendations) ? data.recommendations : [];
+
+    const titleEl = document.getElementById("inv-panel-title");
+    const subEl = document.getElementById("inv-panel-subtitle");
+    const badgeEl = document.getElementById("inv-panel-risk-badge");
+    const dispId = data.display_id || data.cluster_id || "--";
+
+    if (titleEl) titleEl.textContent = `Incident Investigation · Cluster C-${dispId}`;
+    if (subEl) {
+        const latStr = cs.centroid_lat !== undefined ? Number(cs.centroid_lat).toFixed(4) : "--";
+        const lonStr = cs.centroid_lon !== undefined ? Number(cs.centroid_lon).toFixed(4) : "--";
+        subEl.textContent = `Centroid (${latStr}°, ${lonStr}°) · ${cs.detection_count || 0} detection(s) · Gov: ${data.government_status || "UNACKNOWLEDGED"}`;
+    }
+    if (badgeEl) {
+        const score = Number(risk.risk_score || 0);
+        const isHigh = score > 70.0;
+        const tier = isHigh ? "HIGH" : (score > 40.0 ? "MEDIUM" : "LOW");
+        const cls = isHigh ? "high" : (score > 40.0 ? "med" : "low");
+        badgeEl.className = `risk-tag ${cls}`;
+        badgeEl.textContent = `${tier} (${score}/100)`;
+    }
+
+    // A. Satellite Evidence
+    const satContainer = document.getElementById("inv-sat-evidence-content");
+    if (satContainer) {
+        const satsStr = Array.isArray(cs.satellites_observed) && cs.satellites_observed.length > 0
+            ? cs.satellites_observed.join(", ")
+            : "Unavailable";
+        const periodStr = cs.observation_period_hours !== null && cs.observation_period_hours !== undefined
+            ? `${cs.observation_period_hours} hr (${_formatInvVal(cs.first_detected_utc)} → ${_formatInvVal(cs.last_detected_utc)})`
+            : _formatInvVal(cs.last_detected_utc);
+        const frpStr = cs.max_frp_mw !== null && cs.max_frp_mw !== undefined
+            ? `Max ${cs.max_frp_mw} MW (Avg ${cs.avg_frp_mw ?? "--"} MW)`
+            : "Unavailable";
+        const brightStr = cs.max_brightness_k !== null && cs.max_brightness_k !== undefined
+            ? `Max ${cs.max_brightness_k} K (Avg ${cs.avg_brightness_k ?? "--"} K)`
+            : "Unavailable";
+        const missingList = Array.isArray(satEv.missing_fields) && satEv.missing_fields.length > 0
+            ? `<div class="inv-note-box warn"><strong>Incomplete/Unavailable Fields:</strong> ${escapeHtml(satEv.missing_fields.join(", "))}. ${escapeHtml(satEv.data_completeness_note || "")}</div>`
+            : "";
+
+        const detectionsHtml = detections.length > 0
+            ? `
+                <div style="font-size:10.5px; font-weight:700; color:#94a3b8; text-transform:uppercase; margin-top:6px;">
+                    Individual NASA FIRMS Detections (${detections.length}) — distinct from cluster aggregates
+                </div>
+                <div class="inv-detections-list">
+                    ${detections.map(d => `
+                        <div class="inv-detection-row">
+                            <div style="display:flex; justify-content:space-between; gap:6px; font-weight:700; color:#f8fafc;">
+                                <span>#${escapeHtml(String(d.detection_id))} · ${escapeHtml(d.satellite || "Satellite Unknown")}</span>
+                                <span style="color:#fbbf24;">FRP: ${d.frp_mw !== null && d.frp_mw !== undefined ? escapeHtml(String(d.frp_mw)) + " MW" : "Unavailable"}</span>
+                            </div>
+                            <div style="color:#94a3b8; display:flex; flex-wrap:wrap; gap:8px;">
+                                <span class="font-mono">${Number(d.latitude).toFixed(4)}°, ${Number(d.longitude).toFixed(4)}°</span>
+                                <span>UTC: ${escapeHtml(d.acquisition_time_utc || "Unavailable")}</span>
+                                <span>Bright: ${d.brightness_k !== null && d.brightness_k !== undefined ? escapeHtml(String(d.brightness_k)) + " K" : "Unavailable"}</span>
+                                <span>Conf: ${d.confidence_pct !== null && d.confidence_pct !== undefined ? escapeHtml(String(d.confidence_pct)) + "%" : "Unavailable"}</span>
+                            </div>
+                        </div>
+                    `).join("")}
+                </div>`
+            : `<div class="inv-note-box warn">No individual constituent detection rows are linked to this cluster record.</div>`;
+
+        satContainer.innerHTML = `
+            <div class="inv-note-box">${escapeHtml(satEv.measurement_notes || "")}</div>
+            ${missingList}
+            <div class="inv-kv-grid">
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Cluster Identifier</span><span class="inv-kv-val font-mono">C-${escapeHtml(String(dispId))} (${escapeHtml(cs.cluster_key || String(data.cluster_id))})</span></div>
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Satellite / Instrument</span><span class="inv-kv-val">${escapeHtml(satsStr)}</span></div>
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Centroid Coordinates</span><span class="inv-kv-val font-mono">${escapeHtml(String(cs.centroid_lat ?? "--"))}°N, ${escapeHtml(String(cs.centroid_lon ?? "--"))}°E</span></div>
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Detections &amp; Persistence</span><span class="inv-kv-val">${escapeHtml(String(cs.detection_count ?? 0))} detection(s) · ${escapeHtml(String(cs.persistence_days ?? 1))} day(s)</span></div>
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Fire Radiative Power (MW)</span><span class="inv-kv-val font-mono">${escapeHtml(frpStr)}</span></div>
+                <div class="inv-kv-item"><span class="inv-kv-lbl">Brightness Temp (K)</span><span class="inv-kv-val font-mono">${escapeHtml(brightStr)}</span></div>
+                <div class="inv-kv-item" style="grid-column: 1 / -1;"><span class="inv-kv-lbl">Observation Period (UTC)</span><span class="inv-kv-val font-mono">${escapeHtml(periodStr)}</span></div>
+                <div class="inv-kv-item" style="grid-column: 1 / -1;"><span class="inv-kv-lbl">Secondary Verification (STAC)</span><span class="inv-kv-val">${escapeHtml(sec.satellite_status || "UNAVAILABLE")} · ${escapeHtml(sec.satellite_evidence_strength || "INSUFFICIENT SATELLITE DATA")}</span></div>
+            </div>
+            ${detectionsHtml}
+        `;
+    }
+
+    // B. Risk Score Explanation
+    const riskContainer = document.getElementById("inv-risk-explanation-content");
+    const riskBadge = document.getElementById("inv-risk-method-badge");
+    if (riskBadge) riskBadge.textContent = risk.exact_contributions_available ? "5-Factor Formula" : "Qualitative Context";
+    if (riskContainer) {
+        const factors = Array.isArray(risk.factors) ? risk.factors : [];
+        const limHtml = risk.limitation_note
+            ? `<div class="inv-note-box warn">${escapeHtml(risk.limitation_note)}</div>`
+            : "";
+        riskContainer.innerHTML = `
+            <div class="inv-note-box">
+                <strong>Score: ${escapeHtml(String(risk.risk_score ?? 0))}/100 (${escapeHtml(risk.risk_tier || "LOW")})</strong> — ${escapeHtml(risk.threshold_rule || "High Risk requires risk_score > 70.0.")}
+                <div style="margin-top:3px; color:#94a3b8; font-size:10.5px;">Method: ${escapeHtml(risk.scoring_method || "RULE_BASED_EVIDENCE_ENGINE")} · ${escapeHtml(risk.ml_model_status || "")}</div>
+            </div>
+            ${limHtml}
+            ${factors.map(f => {
+                const pts = f.points !== null && f.points !== undefined ? Number(f.points) : null;
+                const maxPts = Number(f.max_points || 1);
+                const pct = pts !== null ? Math.min(100, Math.max(0, (pts / maxPts) * 100)) : 0;
+                const ptsText = pts !== null ? `${pts} / ${maxPts} pts` : `max ${maxPts} pts (qualitative)`;
+                return `
+                    <div class="inv-factor-row">
+                        <div class="inv-factor-top">
+                            <span>${escapeHtml(f.label)}</span>
+                            <span class="font-mono" style="color:#38bdf8;">${escapeHtml(ptsText)}</span>
+                        </div>
+                        <div style="font-size:10.5px; color:#94a3b8;">Measured: <strong style="color:#e2e8f0;">${escapeHtml(String(f.measured_value || "Unavailable"))}</strong></div>
+                        ${pts !== null ? `<div class="inv-factor-bar"><div class="inv-factor-bar-fill" style="width:${pct.toFixed(1)}%;"></div></div>` : ""}
+                        <div style="font-size:10.5px; color:#94a3b8;">${escapeHtml(f.explanation || "")}</div>
+                    </div>
+                `;
+            }).join("")}
+        `;
+    }
+
+    // C. Industrial Proximity Analysis
+    const proxContainer = document.getElementById("inv-proximity-content");
+    if (proxContainer) {
+        if (prox.facility_found) {
+            proxContainer.innerHTML = `
+                <div class="inv-kv-grid">
+                    <div class="inv-kv-item"><span class="inv-kv-lbl">Nearest Facility</span><span class="inv-kv-val">${escapeHtml(prox.facility_name || "Unknown")}</span></div>
+                    <div class="inv-kv-item"><span class="inv-kv-lbl">Facility Type</span><span class="inv-kv-val">${escapeHtml(prox.facility_type || "industrial")}</span></div>
+                    <div class="inv-kv-item"><span class="inv-kv-lbl">Distance</span><span class="inv-kv-val font-mono">${escapeHtml(String(prox.distance_km ?? "--"))} km</span></div>
+                    <div class="inv-kv-item"><span class="inv-kv-lbl">Source</span><span class="inv-kv-val">${escapeHtml(prox.source || "OpenStreetMap")}</span></div>
+                    <div class="inv-kv-item" style="grid-column: 1 / -1;"><span class="inv-kv-lbl">Geographic Relationship</span><span class="inv-kv-val">${escapeHtml(prox.geographic_relationship || "--")}</span></div>
+                </div>
+                <div class="inv-note-box">${escapeHtml(prox.causation_disclaimer || "")}</div>
+            `;
+        } else {
+            proxContainer.innerHTML = `
+                <div class="inv-note-box warn">${escapeHtml(prox.geographic_relationship || "No matching facility was identified in the available dataset.")}</div>
+                <div style="font-size:10.5px; color:#94a3b8;">Source: ${escapeHtml(prox.source || "OpenStreetMap")} · ${escapeHtml(prox.causation_disclaimer || "")}</div>
+            `;
+        }
+    }
+
+    // D. Investigation Recommendations
+    const recsContainer = document.getElementById("inv-recommendations-content");
+    if (recsContainer) {
+        if (recs.length === 0) {
+            recsContainer.innerHTML = `<p class="inv-empty-hint">No verification recommendations generated.</p>`;
+        } else {
+            recsContainer.innerHTML = recs.map(r => `
+                <div class="inv-rec-item">
+                    <div class="inv-rec-title">
+                        <span>${escapeHtml(r.title)}</span>
+                        <span class="inv-rec-prio ${escapeHtml(r.priority || "MEDIUM")}">${escapeHtml(r.priority || "MEDIUM")}</span>
+                    </div>
+                    <div style="font-size:11px; color:#cbd5e1;">${escapeHtml(r.detail)}</div>
+                    <div style="font-size:10px; color:#64748b;" class="font-mono">Basis: ${escapeHtml(r.evidence_basis || "")}</div>
+                </div>
+            `).join("");
+        }
+    }
+
+    // E. Investigation Summary
+    const sumContainer = document.getElementById("inv-summary-content");
+    if (sumContainer) {
+        sumContainer.innerHTML = `<p style="margin:0; font-size:12px; color:#f1f5f9; line-height:1.55;">${escapeHtml(data.investigation_summary || "Investigation summary unavailable.")}</p>`;
+    }
+}
+
+async function openInvestigationPanel(clusterOrId = null, forceRefresh = false) {
+    let cObj = null;
+    if (typeof clusterOrId === "object" && clusterOrId !== null) {
+        cObj = normalizeClusterObject(clusterOrId);
+    } else if (clusterOrId !== null && clusterOrId !== undefined && clusterOrId !== "") {
+        cObj = resolveCluster(clusterOrId);
+    } else if (selectedClusterId || window.selectedClusterId) {
+        cObj = resolveCluster(selectedClusterId || window.selectedClusterId);
+    }
+
+    const cId = cObj ? cObj.id : (clusterOrId ? Number(clusterOrId) : null);
+    const panel = document.getElementById("incident-investigation-panel");
+    if (!panel) return;
+
+    const now = Date.now();
+    const clickKey = `${String(cId)}_${Boolean(forceRefresh)}`;
+    if (!forceRefresh && _lastInvClickKey === clickKey && (now - _lastInvClickAt) < 250) {
+        return;
+    }
+    _lastInvClickKey = clickKey;
+    _lastInvClickAt = now;
+
+    panel.classList.remove("hidden");
+    _activeInvestigationClusterId = cId;
+
+    if (!cId) {
+        renderInvestigationError("Select a genuine hotspot cluster first to run an investigation.", null);
+        return;
+    }
+
+    if (!forceRefresh && _investigationCache.has(cId)) {
+        renderInvestigationPanelPayload(_investigationCache.get(cId));
+        return;
+    }
+
+    if (_investigationInFlight.has(cId) && !forceRefresh) {
+        return _investigationInFlight.get(cId);
+    }
+
+    if (_investigationAbortController) {
+        try { _investigationAbortController.abort(); } catch (_) {}
+    }
+
+    const loadingEl = document.getElementById("inv-loading-state");
+    const errEl = document.getElementById("inv-error-state");
+    if (errEl) errEl.style.display = "none";
+    if (loadingEl) loadingEl.style.display = "flex";
+
+    const titleEl = document.getElementById("inv-panel-title");
+    const subEl = document.getElementById("inv-panel-subtitle");
+    const dNum = cObj ? (cObj.display_id || cObj.cluster_number || cObj.id) : cId;
+    if (titleEl) titleEl.textContent = `Incident Investigation · Cluster C-${dNum}`;
+    if (subEl) subEl.textContent = "Querying backend investigation record...";
+
+    if (!API_BASE) {
+        renderInvestigationError("Backend API is not configured. Live investigation requires backend connectivity.", cId);
+        return;
+    }
+
+    const controller = new AbortController();
+    _investigationAbortController = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+    const reqPromise = (async () => {
+        try {
+            const res = await fetch(`${API_BASE}/api/hotspots/${encodeURIComponent(cId)}/investigation`, {
+                headers: getAuthHeaders(),
+                signal: controller.signal
+            });
+            clearTimeout(timeoutId);
+
+            if (res.status === 401 || res.status === 403) {
+                renderInvestigationError("Authentication required to access the Incident Investigation Assistant. Please sign in.", cId);
+                return;
+            }
+            if (res.status === 404) {
+                renderInvestigationError("This cluster was not found or is excluded from genuine production data.", cId);
+                return;
+            }
+            const contentType = res.headers.get("content-type") || "";
+            if (!res.ok || !contentType.includes("application/json")) {
+                renderInvestigationError(`Investigation request failed (HTTP ${res.status}).`, cId);
+                return;
+            }
+            const data = await res.json();
+            if (_investigationCache.size >= 20) {
+                const oldest = _investigationCache.keys().next().value;
+                _investigationCache.delete(oldest);
+            }
+            _investigationCache.set(cId, data);
+            if (_activeInvestigationClusterId === cId) {
+                renderInvestigationPanelPayload(data);
+            }
+        } catch (err) {
+            clearTimeout(timeoutId);
+            if (err && err.name === "AbortError") {
+                if (_activeInvestigationClusterId === cId) {
+                    renderInvestigationError("Investigation request timed out or was interrupted. Retry to reload.", cId);
+                }
+                return;
+            }
+            renderInvestigationError("Unable to reach investigation service. Check network connectivity and retry.", cId);
+        } finally {
+            _investigationInFlight.delete(cId);
+            if (loadingEl) loadingEl.style.display = "none";
+        }
+    })();
+
+    _investigationInFlight.set(cId, reqPromise);
+    return reqPromise;
+}
+
+function closeInvestigationPanel(clearCache = false) {
+    const panel = document.getElementById("incident-investigation-panel");
+    if (panel) {
+        panel.classList.add("hidden");
+    }
+    if (_investigationAbortController) {
+        try { _investigationAbortController.abort(); } catch (_) {}
+        _investigationAbortController = null;
+    }
+    if (clearCache) {
+        _investigationCache.clear();
+        _investigationInFlight.clear();
+        _activeInvestigationClusterId = null;
+    }
+}
+window.openInvestigationPanel = openInvestigationPanel;
+window.closeInvestigationPanel = closeInvestigationPanel;
+
 // --- INVESTIGATION, SATELLITE EVIDENCE & 3D VIEWER EVENT LISTENERS ---
 function initInvestigationEventListeners() {
-    // Delegated click listener for 3D View, Satellite Verification, and Satellite Inspection
+    // Delegated click listener for Investigate Anomaly, 3D View, Satellite Verification, and Satellite Inspection
     document.addEventListener("click", (e) => {
+        // 0. Investigate Anomaly buttons (non-blocking assistant panel)
+        const btnInv = e.target.closest("#btn-drawer-investigate, .btn-popup-investigate, [data-action='open-investigation-assistant']");
+        if (btnInv) {
+            if (!btnInv.hasAttribute("onclick")) {
+                e.preventDefault();
+                e.stopPropagation();
+                const cId = btnInv.getAttribute("data-cluster-id") || (window.selectedCluster && window.selectedCluster.id) || selectedClusterId;
+                openInvestigationPanel(cId);
+            }
+            return;
+        }
+
         // 1. Satellite Verification buttons
         const btnEv = e.target.closest("#btn-drawer-evidence, .btn-drawer-sat-evidence, .btn-popup-evidence, .btn-hs-evidence, #sat-btn-evidence, [data-action='open-evidence']");
         if (btnEv) {
@@ -5662,12 +6017,32 @@ function initInvestigationEventListeners() {
         });
     }
 
-    // Escape key closes modals or drawer
+    // Wire Investigation Assistant Panel controls
+    const btnInvClose = document.getElementById("btn-inv-close");
+    if (btnInvClose) btnInvClose.addEventListener("click", () => closeInvestigationPanel(false));
+    const btnInvRefresh = document.getElementById("btn-inv-refresh");
+    if (btnInvRefresh) btnInvRefresh.addEventListener("click", () => {
+        const targetId = _activeInvestigationClusterId || selectedClusterId || (window.selectedCluster && window.selectedCluster.id);
+        openInvestigationPanel(targetId, true);
+    });
+    const btnInvRetry = document.getElementById("btn-inv-retry");
+    if (btnInvRetry) btnInvRetry.addEventListener("click", () => {
+        const errEl = document.getElementById("inv-error-state");
+        const retryId = (errEl && errEl.getAttribute("data-retry-cluster-id")) || _activeInvestigationClusterId || selectedClusterId;
+        openInvestigationPanel(retryId, true);
+    });
+
+    // Escape key closes modals, investigation panel (preserving selected hotspot), or drawer
     window.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
             const evModal = document.getElementById("satellite-evidence-modal");
             if (evModal && (!evModal.classList.contains("hidden") || evModal.style.display === "flex")) {
                 closeSatelliteEvidenceModal();
+                return;
+            }
+            const invPanel = document.getElementById("incident-investigation-panel");
+            if (invPanel && !invPanel.classList.contains("hidden")) {
+                closeInvestigationPanel(false);
                 return;
             }
             const drawer = document.getElementById("detail-drawer");
@@ -7239,6 +7614,7 @@ async function handleLogout() {
     window._agniStatsRefreshTriggeredFor = null;
     activeBoomingIncident = null;
     activeBoomingRole = null;
+    if (typeof closeInvestigationPanel === "function") closeInvestigationPanel(true);
     if (typeof dismissBoomingAlertModal === "function") dismissBoomingAlertModal();
     if (typeof dismissBoomingBanner === "function") dismissBoomingBanner();
     window.location.hash = "#/login";

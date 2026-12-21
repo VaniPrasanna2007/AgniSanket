@@ -2382,6 +2382,39 @@ def get_cluster_detail(cluster_id: int, db: Session = Depends(get_db)):
         "explainability": explanations
     }
 
+@app.get("/api/hotspots/{cluster_id}/investigation")
+def get_cluster_investigation(
+    cluster_id: int,
+    current_user: User = Depends(require_roles(["ANALYST", "GOVERNMENT_AUTHORITY", "ADMIN"])),
+    db: Session = Depends(get_db)
+):
+    from features.investigation_assistant import build_cluster_investigation
+
+    cluster = (
+        db.query(HotspotCluster)
+        .options(selectinload(HotspotCluster.hotspots).defer(RawHotspot.raw_json))
+        .filter(HotspotCluster.id == cluster_id)
+        .first()
+    )
+    if is_synthetic_cluster(cluster):
+        raise HTTPException(status_code=404, detail="Hotspot cluster not found")
+    if not cluster:
+        _, disp_to_id = get_display_id_map(db)
+        if cluster_id in disp_to_id:
+            real_id = disp_to_id[cluster_id]
+            cluster = (
+                db.query(HotspotCluster)
+                .options(selectinload(HotspotCluster.hotspots).defer(RawHotspot.raw_json))
+                .filter(HotspotCluster.id == real_id)
+                .first()
+            )
+    if not cluster or is_synthetic_cluster(cluster):
+        raise HTTPException(status_code=404, detail="Hotspot cluster not found")
+
+    id_to_display, _ = get_display_id_map(db)
+    disp_id = id_to_display.get(cluster.id, cluster.id)
+    return build_cluster_investigation(db, cluster, disp_id)
+
 @app.get("/api/facilities")
 def list_facilities(db: Session = Depends(get_db)):
     cached_resp = get_cached_response("facilities", ttl=3600)
