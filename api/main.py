@@ -236,13 +236,32 @@ async def start_background_tasks():
         print("[AUTO-REFRESH SETUP] Background periodic heavy scan is DISABLED on web worker (AGNI_ENABLE_BACKGROUND_SCAN=false). On-demand /api/scan remains available.")
 
     # When primary PostgreSQL (e.g. Neon quota exceeded) falls back to emergency SQLite,
-    # fetch fresh NASA FIRMS observations in background without blocking port binding or login.
+    # fetch fresh NASA FIRMS observations cleanly after a brief settle delay unless a recent run exists.
     db_info = get_database_info()
     firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
     firms_ok = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
     if db_info.get("is_emergency_fallback") and firms_ok:
-        print("[FALLBACK RECOVERY] Scheduling background NASA FIRMS catch-up scan on emergency SQLite database...")
-        asyncio.create_task(asyncio.to_thread(run_pipeline_scan_worker, "startup_fallback_refresh", 2))
+        async def _delayed_fallback_catchup():
+            await asyncio.sleep(5)
+            db_chk = SessionLocal()
+            should_run = True
+            try:
+                latest_run = db_chk.query(IngestionRun).filter(
+                    IngestionRun.status.in_(["SUCCESS", "NO_NEW_DATA"])
+                ).order_by(IngestionRun.completed_at.desc()).first()
+                if latest_run and latest_run.completed_at:
+                    age_s = (datetime.utcnow() - latest_run.completed_at).total_seconds()
+                    if age_s < 1800:
+                        should_run = False
+            except Exception:
+                pass
+            finally:
+                db_chk.close()
+            if should_run:
+                print("[FALLBACK RECOVERY] Running delayed NASA FIRMS catch-up scan on SQLite fallback...")
+                await asyncio.to_thread(run_pipeline_scan_worker, "startup_fallback_refresh", 2)
+
+        asyncio.create_task(_delayed_fallback_catchup())
 
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)

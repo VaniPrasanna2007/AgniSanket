@@ -55,10 +55,22 @@ jobs:
                       print("::error::Backend FIRMS_MAP_KEY is not configured on Render.")
                       sys.exit(1)
                   sys.exit(0)
+              except urllib.error.HTTPError as he:
+                  last_err = he
+                  if he.code == 429:
+                      retry_after = int(he.headers.get("Retry-After") or 30)
+                      wait_s = max(30, min(90, retry_after))
+                      print(f"[Attempt {attempt}/8] Render edge rate-limited (HTTP 429). Backing off {wait_s}s...")
+                      if attempt >= 3:
+                          break
+                      time.sleep(wait_s)
+                  else:
+                      print(f"[Attempt {attempt}/8] Backend HTTP {he.code}: {he}")
+                      time.sleep(15)
               except Exception as exc:
                   last_err = exc
                   print(f"[Attempt {attempt}/8] Backend waking or transient error: {exc}")
-                  time.sleep(12)
+                  time.sleep(15)
           print(f"::error::Backend failed to respond to /api/health after 8 attempts: {last_err}")
           sys.exit(1)
           PYEOF

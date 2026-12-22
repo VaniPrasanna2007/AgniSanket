@@ -1097,26 +1097,46 @@ async function fetchWithFallback(apiUrl, fallbackPath, options = {}) {
             }
         };
 
-        const retryTimeouts = [options.timeout || 15000, 25000, 35000];
+        if (typeof window._isInBackendCooldown === "function" && window._isInBackendCooldown() && apiUrl.startsWith("http") && API_BASE && apiUrl.startsWith(API_BASE)) {
+            console.warn(`[AgniSanket] Skipping ${apiUrl} during active backend rate-limit cooldown.`);
+            if (isCoreEndpoint) {
+                const existingCacheSrc = window._agniFreshness ? window._agniFreshness.cacheSource : null;
+                if (existingCacheSrc === "IndexedDB" || existingCacheSrc === "localStorage") {
+                    updateDataSourceBanner(false, apiUrl, { usingCache: true, cacheSource: existingCacheSrc });
+                } else {
+                    updateDataSourceBanner(false, apiUrl, { usingCache: false, cacheSource: null });
+                }
+            }
+            return null;
+        }
+
+        const retryTimeouts = [options.timeout || 15000, 25000];
         let result = await attemptFetch(retryTimeouts[0]);
 
-        // Retry only on cold-start/network/429/5xx, never on 401/403/404
+        if (result.status === 429 && typeof window._setBackendCooldown === "function") {
+            window._setBackendCooldown(result.retryAfterSec);
+        }
+
+        // Retry only once on cold-start/network/5xx; NEVER retry on 429/401/403/400/404 to prevent edge rate-limit storms
         for (let attempt = 1; attempt < retryTimeouts.length; attempt++) {
             const isAuthFailure = result.status === 401 || result.status === 403;
             const isClientNotFound = result.status === 400 || result.status === 404;
-            if (result.ok || options.noRetry || !isGetMethod || isAuthFailure || isClientNotFound) {
+            const isRateLimited = result.status === 429 || (typeof window._isInBackendCooldown === "function" && window._isInBackendCooldown());
+            if (result.ok || options.noRetry || !isGetMethod || isAuthFailure || isClientNotFound || isRateLimited) {
                 break;
             }
             const lbl = document.getElementById("data-source-label");
             if (isCoreEndpoint && lbl && !window._agniFreshness?.usingCache && !isLiveApiConnected) {
-                lbl.innerText = result.status === 429 ? "Rate Limited (Backing Off...)" : "Waking Backend (Retrying...)";
+                lbl.innerText = "Waking Backend (Retrying...)";
             }
-            const baseWait = result.status === 429
-                ? Math.max(2000, (result.retryAfterSec || 3) * 1000)
-                : (1200 * attempt);
+            const baseWait = 1500 * attempt;
             const jitter = Math.floor(Math.random() * 450);
             await new Promise(r => setTimeout(r, baseWait + jitter));
             result = await attemptFetch(retryTimeouts[attempt]);
+            if (result.status === 429) {
+                if (typeof window._setBackendCooldown === "function") window._setBackendCooldown(result.retryAfterSec);
+                break;
+            }
         }
 
         if (result.ok) {
@@ -3957,6 +3977,7 @@ function showExecutiveReportBriefing() {
 async function pollUpdates() {
     if (typeof document !== "undefined" && document.hidden) return;
     if (!currentUser) return;
+    if (typeof window._isInBackendCooldown === "function" && window._isInBackendCooldown()) return;
 
     await loadDashboardStats(true);
     if (!_hotspotsHasLiveLoaded && !_isHotspotFetchInFlight) {
@@ -6924,6 +6945,7 @@ window.handleHashRouting = handleHashRouting;
 async function triggerAutoScan() {
     if (typeof document !== "undefined" && document.hidden) return;
     if (!currentUser) return;
+    if (typeof window._isInBackendCooldown === "function" && window._isInBackendCooldown()) return;
 
     const syncBadge = document.getElementById("auto-sync-badge");
     if (syncBadge) {
@@ -7253,8 +7275,22 @@ function _setDemoAuthStatus(mode, message = "") {
     }
 }
 
+let _backendRateLimitUntil = 0;
+
+function _setBackendCooldown(retryAfterSec = 0) {
+    const ms = Math.max(15000, Math.min(90000, (Number(retryAfterSec) || 15) * 1000));
+    _backendRateLimitUntil = Math.max(_backendRateLimitUntil, Date.now() + ms);
+}
+window._setBackendCooldown = _setBackendCooldown;
+
+function _isInBackendCooldown() {
+    return Date.now() < _backendRateLimitUntil;
+}
+window._isInBackendCooldown = _isInBackendCooldown;
+
 let _backendWarmupPromise = null;
 let _backendWarmupResolvedAt = 0;
+let _backendWarmupFailedAt = 0;
 let _backendReadyState = "idle"; // "idle" | "warming" | "ready" | "degraded"
 
 function _updateLoginWarmupHint(state) {
@@ -7267,6 +7303,8 @@ function _updateLoginWarmupHint(state) {
         _setDemoAuthStatus("hidden");
     } else if (state === "degraded") {
         _setDemoAuthStatus("error", "Live server connection timed out during startup. Select a role to retry.");
+    } else if (state === "cooldown") {
+        _setDemoAuthStatus("error", "Server is cooling down after rate limit (HTTP 429). Please wait ~15 seconds and select a role.");
     }
 }
 
@@ -7275,6 +7313,13 @@ function warmUpBackendOnce() {
     const now = Date.now();
     if (_backendReadyState === "ready" && (now - _backendWarmupResolvedAt) < 90000) {
         return Promise.resolve({ ok: true, state: "ready", cached: true });
+    }
+    if (_isInBackendCooldown()) {
+        _updateLoginWarmupHint("cooldown");
+        return Promise.resolve({ ok: false, state: "cooldown" });
+    }
+    if (_backendWarmupFailedAt && (now - _backendWarmupFailedAt) < 30000) {
+        return Promise.resolve({ ok: false, state: "degraded", cached: true });
     }
     if (_backendWarmupPromise) {
         return _backendWarmupPromise;
@@ -7295,15 +7340,25 @@ function warmUpBackendOnce() {
             if (res.ok) {
                 _backendReadyState = "ready";
                 _backendWarmupResolvedAt = Date.now();
+                _backendWarmupFailedAt = 0;
                 _updateLoginWarmupHint("ready");
                 return { ok: true, state: "ready", status: res.status };
             }
+            if (res.status === 429) {
+                _setBackendCooldown(parseInt(res.headers.get("retry-after") || "15", 10));
+                _backendReadyState = "degraded";
+                _backendWarmupFailedAt = Date.now();
+                _updateLoginWarmupHint("cooldown");
+                return { ok: false, state: "cooldown", status: res.status };
+            }
             _backendReadyState = "degraded";
+            _backendWarmupFailedAt = Date.now();
             _updateLoginWarmupHint("degraded");
             return { ok: false, state: "degraded", status: res.status };
         } catch (err) {
             clearTimeout(timer);
             _backendReadyState = "degraded";
+            _backendWarmupFailedAt = Date.now();
             _updateLoginWarmupHint("degraded");
             return { ok: false, state: "degraded", error: err && err.name ? err.name : "network" };
         } finally {
@@ -7398,20 +7453,27 @@ async function postAuthWithColdStartRetry(url, payload, onStatus = null) {
                 };
             }
 
-            const isRetryableHttp = res.status === 429 || res.status >= 500;
+            if (res.status === 429) {
+                _setBackendCooldown(parseInt(res.headers.get("retry-after") || "15", 10));
+                return {
+                    ok: false,
+                    status: 429,
+                    errorKind: "RATE_LIMITED",
+                    message: "Backend server is temporarily rate-limited (HTTP 429). Please wait ~15 seconds and try again."
+                };
+            }
+
+            const isRetryableHttp = res.status >= 500;
             if (!isRetryableHttp || idx === attemptTimeouts.length - 1) {
                 return {
                     ok: false,
                     status: res.status,
-                    errorKind: res.status === 429 ? "RATE_LIMITED" : "BACKEND_UNAVAILABLE",
-                    message: res.status === 429
-                        ? "Backend server is temporarily rate-limited (HTTP 429). Please wait a few seconds and try again."
-                        : `Backend server returned HTTP ${res.status}. Please retry once the server finishes waking up.`
+                    errorKind: "BACKEND_UNAVAILABLE",
+                    message: `Backend server returned HTTP ${res.status}. Please retry once the server finishes waking up.`
                 };
             }
 
-            const retryAfterSec = parseInt(res.headers.get("retry-after") || "0", 10);
-            const waitMs = res.status === 429 ? Math.max(2000, (retryAfterSec || 2) * 1000) : (1200 * (idx + 1));
+            const waitMs = 1200 * (idx + 1);
             await new Promise(r => setTimeout(r, waitMs));
         } catch (err) {
             clearTimeout(timer);

@@ -57,22 +57,20 @@ window.getAgniBackendUrl = function() {
         }
     } catch (_) {}
 
-    // 4. Config object override
+    // 4. Local development / FastAPI-served localhost default (never hits external URL unless explicitly overridden)
+    if (window.location && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) {
+        if (window.location.port && window.location.port !== "3000" && window.location.port !== "5173" && window.location.port !== "5500") {
+            return window.location.origin.replace(/\/+$/, '');
+        }
+        return "http://127.0.0.1:8000";
+    }
+
+    // 5. Config object override (for Netlify / deployed static hosts)
     if (window.AGNI_CONFIG && window.AGNI_CONFIG.BACKEND_URL && window.AGNI_CONFIG.BACKEND_URL.trim() !== "") {
         return window.AGNI_CONFIG.BACKEND_URL.trim().replace(/\/+$/, '');
     }
 
-    // 5. If explicitly hosted by FastAPI backend server on port 8000
-    if (window.location && window.location.port === "8000") {
-        return window.location.origin.replace(/\/+$/, '');
-    }
-
-    // 6. Local development default
-    if (window.location && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) {
-        return "http://127.0.0.1:8000";
-    }
-
-    // 7. On static hosts (e.g. Netlify, GitHub Pages), default to production live backend
+    // 6. On static hosts (e.g. Netlify, GitHub Pages), default to production live backend
     return (window.AGNI_CONFIG && window.AGNI_CONFIG.BACKEND_URL) || "https://agnisanket-1.onrender.com";
 };
 

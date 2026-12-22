@@ -1,7 +1,7 @@
 import os
 import logging
 from urllib.parse import urlparse
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, declarative_base
 from dotenv import load_dotenv
 
@@ -30,6 +30,26 @@ def sanitize_db_url(url: str) -> str:
 _primary_db_error = None
 _using_emergency_fallback = False
 
+_SQLITE_FALLBACK_FILE = os.getenv("AGNI_SQLITE_FALLBACK_PATH", "./sih_thermal.db").strip() or "./sih_thermal.db"
+_SQLITE_FALLBACK_URL = _SQLITE_FALLBACK_FILE if _SQLITE_FALLBACK_FILE.startswith("sqlite:///") else f"sqlite:///{_SQLITE_FALLBACK_FILE}"
+
+
+def _build_sqlite_engine(url: str):
+    eng = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
+
+    @event.listens_for(eng, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=15000")
+        finally:
+            cursor.close()
+
+    return eng
+
+
 if raw_db_url and raw_db_url.strip():
     configured_url = raw_db_url.strip()
     # Normalize postgres:// to postgresql:// for SQLAlchemy compatibility
@@ -55,7 +75,7 @@ if raw_db_url and raw_db_url.strip():
     
     if DB_URL.startswith("sqlite"):
         logger.info("[DATABASE CONFIG] Using SQLite database. Connection: %s", sanitize_db_url(DB_URL))
-        engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+        engine = _build_sqlite_engine(DB_URL)
     else:
         logger.info("[DATABASE CONFIG] Configured database type: %s. Connecting to: %s", dialect, sanitize_db_url(DB_URL))
         try:
@@ -82,14 +102,14 @@ if raw_db_url and raw_db_url.strip():
                     f"Failed to connect to configured database ({dialect}): {_primary_db_error}"
                 ) from e
             _using_emergency_fallback = True
-            DB_URL = "sqlite:///./sih_thermal.db"
-            logger.warning("[DATABASE FALLBACK] Falling back to local SQLite (sih_thermal.db) so API remains operational while primary PostgreSQL is unavailable.")
-            engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+            DB_URL = _SQLITE_FALLBACK_URL
+            logger.warning("[DATABASE FALLBACK] Falling back to SQLite (%s) so API remains operational while primary PostgreSQL is unavailable.", _SQLITE_FALLBACK_FILE)
+            engine = _build_sqlite_engine(DB_URL)
 else:
     # No PostgreSQL URL configured - only now fall back to local SQLite
-    DB_URL = "sqlite:///./sih_thermal.db"
-    logger.info("[DATABASE CONFIG] No DATABASE_URL or DB_URL configured. Defaulting to local SQLite: sih_thermal.db")
-    engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+    DB_URL = _SQLITE_FALLBACK_URL
+    logger.info("[DATABASE CONFIG] No DATABASE_URL or DB_URL configured. Defaulting to SQLite: %s", _SQLITE_FALLBACK_FILE)
+    engine = _build_sqlite_engine(DB_URL)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
