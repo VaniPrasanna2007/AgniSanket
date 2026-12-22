@@ -428,6 +428,7 @@ def seed_default_users(db: Session):
         )
     ]
 
+    changed = False
     for username, password, role, email in seed_users:
 
         user = (
@@ -447,15 +448,21 @@ def seed_default_users(db: Session):
             )
 
             db.add(user)
+            changed = True
 
         else:
-            user.password_hash = hash_password(password)
-            user.role = role
-
+            if not user.password_hash or not verify_password(password, user.password_hash):
+                user.password_hash = hash_password(password)
+                changed = True
+            if user.role != role:
+                user.role = role
+                changed = True
             if not user.email:
                 user.email = email
+                changed = True
 
-    db.commit()
+    if changed:
+        db.commit()
 
     print(
         "[AUTH DB SEED] Created/Updated default seed users "

@@ -27,6 +27,9 @@ def sanitize_db_url(url: str) -> str:
     except Exception:
         return "<masked-url>"
 
+_primary_db_error = None
+_using_emergency_fallback = False
+
 if raw_db_url and raw_db_url.strip():
     configured_url = raw_db_url.strip()
     # Normalize postgres:// to postgresql:// for SQLAlchemy compatibility
@@ -56,26 +59,32 @@ if raw_db_url and raw_db_url.strip():
     else:
         logger.info("[DATABASE CONFIG] Configured database type: %s. Connecting to: %s", dialect, sanitize_db_url(DB_URL))
         try:
-            # Configure pooling for production PostgreSQL connections
+            # Configure pooling with fast connect_timeout so unresponsive/quota-exceeded DBs fail fast
             engine = create_engine(
                 DB_URL,
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=5,
-                pool_timeout=15,
-                pool_recycle=1800
+                pool_timeout=10,
+                pool_recycle=1800,
+                connect_args={"connect_timeout": 6},
             )
-            # Test connection immediately
             with engine.connect() as conn:
                 pass
             logger.info("[DATABASE CONFIG] Successfully established connection to %s database.", dialect)
         except Exception as e:
-            logger.error("[DATABASE FATAL] Connection to %s database failed: %s", dialect, e)
-            logger.error("[DATABASE FATAL] Target endpoint: %s", sanitize_db_url(DB_URL))
-            logger.error("[DATABASE FATAL] SQLite fallback is disabled because a database URL was explicitly configured.")
-            raise ConnectionError(
-                f"Failed to connect to configured database ({dialect}): {e}. Check DATABASE_URL/DB_URL credentials and network reachability."
-            ) from e
+            _primary_db_error = str(e).strip()[:240]
+            logger.error("[DATABASE ERROR] Connection to %s database failed: %s", dialect, _primary_db_error)
+            logger.error("[DATABASE ERROR] Target endpoint: %s", sanitize_db_url(DB_URL))
+            strict_persistent = os.getenv("AGNI_REQUIRE_PERSISTENT_DB", "false").lower() in ("true", "1", "yes")
+            if strict_persistent:
+                raise ConnectionError(
+                    f"Failed to connect to configured database ({dialect}): {_primary_db_error}"
+                ) from e
+            _using_emergency_fallback = True
+            DB_URL = "sqlite:///./sih_thermal.db"
+            logger.warning("[DATABASE FALLBACK] Falling back to local SQLite (sih_thermal.db) so API remains operational while primary PostgreSQL is unavailable.")
+            engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
 else:
     # No PostgreSQL URL configured - only now fall back to local SQLite
     DB_URL = "sqlite:///./sih_thermal.db"
@@ -97,10 +106,15 @@ def get_database_info() -> dict:
     url_str = str(engine.url)
     is_pg = "postgresql" in url_str
     is_neon = "neon.tech" in url_str
+    provider = "Neon PostgreSQL" if is_neon else ("PostgreSQL" if is_pg else "SQLite (ephemeral local)")
+    if not is_pg and _using_emergency_fallback:
+        provider = "SQLite (emergency fallback — primary PostgreSQL unavailable)"
     return {
         "database_type": "PostgreSQL" if is_pg else "SQLite",
-        "database_provider": "Neon PostgreSQL" if is_neon else ("PostgreSQL" if is_pg else "SQLite (ephemeral local)"),
+        "database_provider": provider,
         "is_persistent": is_pg,
+        "is_emergency_fallback": _using_emergency_fallback,
+        "primary_db_error": _primary_db_error,
         "sanitized_endpoint": sanitize_db_url(DB_URL),
     }
 
@@ -117,8 +131,33 @@ def _ensure_columns(table_name: str, columns: list):
                 conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"))
 
 
+def _sync_missing_table_columns():
+    from sqlalchemy import inspect, text
+    inspector = inspect(engine)
+    dialect = engine.dialect
+    for table_name, table in Base.metadata.tables.items():
+        if not inspector.has_table(table_name):
+            continue
+        existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+        for col in table.columns:
+            if col.name in existing_cols or col.primary_key:
+                continue
+            col_type = col.type.compile(dialect=dialect)
+            default_clause = ""
+            if col.default is not None and col.default.is_scalar:
+                arg = col.default.arg
+                if isinstance(arg, str):
+                    safe_arg = arg.replace("'", "''")
+                    default_clause = f" DEFAULT '{safe_arg}'"
+                elif isinstance(arg, (int, float)):
+                    default_clause = f" DEFAULT {arg}"
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col.name} {col_type}{default_clause}"))
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    _sync_missing_table_columns()
     _ensure_columns("hotspot_clusters", [
         ("government_status", "VARCHAR DEFAULT 'UNACKNOWLEDGED'"),
         ("government_notes", "TEXT"),

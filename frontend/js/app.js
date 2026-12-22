@@ -7255,6 +7255,68 @@ function _setDemoAuthStatus(mode, message = "") {
     }
 }
 
+let _backendWarmupPromise = null;
+let _backendWarmupResolvedAt = 0;
+let _backendReadyState = "idle"; // "idle" | "warming" | "ready" | "degraded"
+
+function _updateLoginWarmupHint(state) {
+    if (typeof _isDemoLoginInFlight !== "undefined" && _isDemoLoginInFlight) return;
+    const box = document.getElementById("demo-auth-status");
+    if (box && box.classList.contains("error")) return;
+    if (state === "warming") {
+        _setDemoAuthStatus("connecting", "Preparing live server connection...");
+    } else if (state === "ready") {
+        _setDemoAuthStatus("hidden");
+    } else if (state === "degraded") {
+        _setDemoAuthStatus("error", "Live server connection timed out during startup. Select a role to retry.");
+    }
+}
+
+function warmUpBackendOnce() {
+    if (!API_BASE) return Promise.resolve({ ok: false, state: "unconfigured" });
+    const now = Date.now();
+    if (_backendReadyState === "ready" && (now - _backendWarmupResolvedAt) < 90000) {
+        return Promise.resolve({ ok: true, state: "ready", cached: true });
+    }
+    if (_backendWarmupPromise) {
+        return _backendWarmupPromise;
+    }
+
+    _backendReadyState = "warming";
+    _updateLoginWarmupHint("warming");
+
+    _backendWarmupPromise = (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 45000);
+        try {
+            const res = await fetch(`${API_BASE}/api/health`, {
+                method: "GET",
+                signal: controller.signal
+            });
+            clearTimeout(timer);
+            if (res.ok) {
+                _backendReadyState = "ready";
+                _backendWarmupResolvedAt = Date.now();
+                _updateLoginWarmupHint("ready");
+                return { ok: true, state: "ready", status: res.status };
+            }
+            _backendReadyState = "degraded";
+            _updateLoginWarmupHint("degraded");
+            return { ok: false, state: "degraded", status: res.status };
+        } catch (err) {
+            clearTimeout(timer);
+            _backendReadyState = "degraded";
+            _updateLoginWarmupHint("degraded");
+            return { ok: false, state: "degraded", error: err && err.name ? err.name : "network" };
+        } finally {
+            _backendWarmupPromise = null;
+        }
+    })();
+
+    return _backendWarmupPromise;
+}
+window.warmUpBackendOnce = warmUpBackendOnce;
+
 async function postAuthWithColdStartRetry(url, payload, onStatus = null) {
     if (!API_BASE && url.startsWith("/api/")) {
         return {
@@ -7265,11 +7327,10 @@ async function postAuthWithColdStartRetry(url, payload, onStatus = null) {
         };
     }
 
-    const attemptTimeouts = [18000, 25000, 30000];
+    const attemptTimeouts = [35000, 40000];
     const statusLabels = [
-        "Connecting to server...",
-        "Waking up backend (Render cold start)... Retrying (2/3)",
-        "Still waking backend... Final attempt (3/3)"
+        "Connecting to AgniSanket server...",
+        "Starting server, please wait a moment..."
     ];
 
     for (let idx = 0; idx < attemptTimeouts.length; idx++) {
@@ -7300,6 +7361,8 @@ async function postAuthWithColdStartRetry(url, payload, onStatus = null) {
             }
 
             if (res.ok && data && _isValidBackendJwt(data.access_token) && data.user && data.user.role) {
+                _backendReadyState = "ready";
+                _backendWarmupResolvedAt = Date.now();
                 return { ok: true, status: res.status, data };
             }
 
@@ -7695,6 +7758,9 @@ function updateAuthUI() {
         if (switcher) switcher.style.display = "none";
         if (!window.location.hash.startsWith("#/login")) {
             window.location.hash = "#/login";
+        }
+        if (typeof warmUpBackendOnce === "function") {
+            warmUpBackendOnce();
         }
         checkLoginUrlParams();
     } else {

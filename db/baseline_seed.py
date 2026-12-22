@@ -18,10 +18,10 @@ def seed_baseline_if_empty(db: Session) -> bool:
     5. Optional; failure to read seed file logs a warning and does not hide DB errors.
     """
     try:
-        cluster_count = db.query(HotspotCluster).count()
-        hotspot_count = db.query(RawHotspot).count()
+        has_cluster = db.query(HotspotCluster.id).limit(1).first() is not None
+        has_hotspot = db.query(RawHotspot.id).limit(1).first() is not None
 
-        if cluster_count > 0 or hotspot_count > 0:
+        if has_cluster or has_hotspot:
             # Database already contains data. Strictly do NOT reseed.
             return False
 

@@ -320,7 +320,22 @@ async function runHarness() {
     const validAnalystJwt = makeJwt("analyst1", "ANALYST", 3600);
     assert.strictEqual(context._isValidBackendJwt(validAnalystJwt), true);
 
-    // 2. Awake backend: single demo-login call succeeds immediately, zero extra calls
+    // 2. Background warmUpBackendOnce() shares singleton promise and caches ready state
+    calls.length = 0;
+    fetchHandler = async (u) => {
+        assert.ok(String(u).endsWith("/api/health"));
+        await new Promise(r => global.setTimeout(r, 10));
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ status: "online" }) };
+    };
+    const [w1, w2] = await Promise.all([context.warmUpBackendOnce(), context.warmUpBackendOnce()]);
+    assert.strictEqual(w1.ok, true);
+    assert.strictEqual(w2.ok, true);
+    assert.strictEqual(calls.length, 1);
+    const w3 = await context.warmUpBackendOnce();
+    assert.strictEqual(w3.cached, true);
+    assert.strictEqual(calls.length, 1);
+
+    // 2b. Awake backend: single demo-login call succeeds immediately, zero extra calls
     calls.length = 0;
     dashboardRenders.length = 0;
     fetchHandler = async () => ({
@@ -339,7 +354,7 @@ async function runHarness() {
     assert.strictEqual(context.window.location.hash, "#/dashboard");
     assert.ok(elements["demo-auth-status"].className.includes("hidden"));
 
-    // 3. Cold-start simulation: attempt 1 times out (AbortError), attempt 2 returns 503, attempt 3 returns 200
+    // 3. Cold-start simulation: attempt 1 returns 503/timeout, attempt 2 succeeds with 200
     context.sessionStorage.clear();
     context.authToken = null;
     context.currentUser = null;
@@ -349,11 +364,6 @@ async function runHarness() {
     const statusMessages = [];
     fetchHandler = async (_url, _opts, attempt) => {
         if (attempt === 1) {
-            const err = new Error("Aborted");
-            err.name = "AbortError";
-            throw err;
-        }
-        if (attempt === 2) {
             return {
                 ok: false,
                 status: 503,
@@ -377,15 +387,14 @@ async function runHarness() {
         (mode, msg) => statusMessages.push({ mode, msg })
     );
     assert.strictEqual(coldRes.ok, true);
-    assert.strictEqual(calls.length, 3);
-    // Timeout schedule covers Render cold starts (>= 18s, 25s, 30s)
-    assert.ok(recordedTimeouts.includes(18000));
-    assert.ok(recordedTimeouts.includes(25000));
-    assert.ok(recordedTimeouts.includes(30000));
-    assert.ok(statusMessages.some(s => s.msg.includes("Connecting to server")));
-    assert.ok(statusMessages.some(s => s.msg.includes("Waking up backend")));
+    assert.strictEqual(calls.length, 2);
+    // Timeout schedule waits patiently (35s, 40s) instead of aborting prematurely
+    assert.ok(recordedTimeouts.includes(35000));
+    assert.ok(recordedTimeouts.includes(40000));
+    assert.ok(statusMessages.some(s => s.msg.includes("Connecting to AgniSanket server")));
+    assert.ok(statusMessages.some(s => s.msg.includes("Starting server")));
 
-    // 4. Slow 10-25s backend response succeeds on attempt 1 without failing
+    // 4. Slow 10-30s backend response succeeds on attempt 1 without failing
     calls.length = 0;
     fetchHandler = async () => {
         await new Promise(r => global.setTimeout(r, 40));
@@ -414,7 +423,7 @@ async function runHarness() {
     };
     const okDown = await context.launchDemoSession("ANALYST");
     assert.strictEqual(okDown, false);
-    assert.strictEqual(calls.length, 3);
+    assert.strictEqual(calls.length, 2);
     assert.strictEqual(sessionStorage.getItem("auth_token"), null);
     assert.strictEqual(sessionStorage.getItem("token"), null);
     assert.strictEqual(context.window.location.hash, "#/login");

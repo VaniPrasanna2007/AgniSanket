@@ -235,6 +235,15 @@ async def start_background_tasks():
     else:
         print("[AUTO-REFRESH SETUP] Background periodic heavy scan is DISABLED on web worker (AGNI_ENABLE_BACKGROUND_SCAN=false). On-demand /api/scan remains available.")
 
+    # When primary PostgreSQL (e.g. Neon quota exceeded) falls back to emergency SQLite,
+    # fetch fresh NASA FIRMS observations in background without blocking port binding or login.
+    db_info = get_database_info()
+    firms_key_val = (os.getenv("FIRMS_MAP_KEY") or "").strip()
+    firms_ok = bool(firms_key_val) and firms_key_val not in ("your_firms_map_key_here", "YOUR_NASA_FIRMS_MAP_KEY_HERE")
+    if db_info.get("is_emergency_fallback") and firms_ok:
+        print("[FALLBACK RECOVERY] Scheduling background NASA FIRMS catch-up scan on emergency SQLite database...")
+        asyncio.create_task(asyncio.to_thread(run_pipeline_scan_worker, "startup_fallback_refresh", 2))
+
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
@@ -1907,6 +1916,8 @@ def health_check():
         "database_type": db_info["database_type"],
         "database_provider": db_info["database_provider"],
         "is_persistent_db": db_info["is_persistent"],
+        "is_emergency_fallback": db_info.get("is_emergency_fallback", False),
+        "primary_db_error": db_info.get("primary_db_error"),
         "background_scan_enabled": AGNI_ENABLE_BACKGROUND_SCAN,
         "firms_key_configured": firms_configured,
     }
