@@ -403,9 +403,7 @@ function updateSystemHealthBadges() {
         badgeBg = "rgba(239, 68, 68, 0.14)";
         badgeColor = "#f87171";
     } else if (f.apiConnected && !f.usingCache) {
-        if (f.isPersistentDb === false) {
-            text = "Degraded (Ephemeral DB)";
-        } else if (f.dataFreshness === "LIVE") {
+        if (f.dataFreshness === "LIVE") {
             text = "Operational";
             dotCls = "pulse-dot-green";
             badgeBg = "rgba(16, 185, 129, 0.14)";
@@ -8494,6 +8492,8 @@ async function loadAdminDashboardLandingView() {
     try {
         const data = await fetchWithFallback(`${API_BASE}/api/admin/system-overview`, "data/admin_overview.json", { headers: getAuthHeaders() });
         if (data) {
+            const isEphemeralDb = data.system?.is_persistent_db === false;
+            const dbType = data.system?.database_type || "PostgreSQL";
             const uEl = document.getElementById("admin-stat-users");
             if (uEl && data.users) uEl.innerText = data.users.total_users;
             const cEl = document.getElementById("admin-stat-clusters");
@@ -8501,9 +8501,29 @@ async function loadAdminDashboardLandingView() {
             const aEl = document.getElementById("admin-stat-active-incidents");
             if (aEl && data.data_ingestion) aEl.innerText = data.data_ingestion.high_risk_anomalies || data.pending_incidents || 0;
             const hEl = document.getElementById("admin-stat-health-status");
-            if (hEl) hEl.innerText = "OPTIMAL";
+            if (hEl) {
+                hEl.innerText = isEphemeralDb ? "DEGRADED" : "OPTIMAL";
+                hEl.style.color = isEphemeralDb ? "#fbbf24" : "";
+            }
             const dbEl = document.getElementById("admin-stat-db");
-            if (dbEl && data.system) dbEl.innerText = data.system.database_type || "PostgreSQL";
+            if (dbEl && data.system) {
+                dbEl.innerText = isEphemeralDb ? `${dbType} (Ephemeral)` : dbType;
+                dbEl.title = data.system.database_provider || dbType;
+            }
+            const dbPillEl = document.getElementById("admin-dash-db-pill");
+            if (dbPillEl && data.system) {
+                if (isEphemeralDb) {
+                    dbPillEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Degraded (Ephemeral DB: ${escapeHtml(dbType)})`;
+                    dbPillEl.style.background = "rgba(245, 158, 11, 0.14)";
+                    dbPillEl.style.color = "#fbbf24";
+                    dbPillEl.style.borderColor = "rgba(245, 158, 11, 0.35)";
+                } else {
+                    dbPillEl.innerHTML = `<i class="fa-solid fa-database"></i> ${escapeHtml(dbType)} Connected`;
+                    dbPillEl.style.background = "";
+                    dbPillEl.style.color = "";
+                    dbPillEl.style.borderColor = "";
+                }
+            }
 
             // Update Threat Banner
             const threatBanner = document.getElementById("admin-dash-alert-threat");
@@ -8649,32 +8669,71 @@ async function loadAdminHealthView(isPing = false) {
         const latency = Math.round(performance.now() - t0);
         const data = await res.json();
         
+        const isEphemeralDb = data.system?.is_persistent_db === false;
+        const dbType = data.system?.database_type || "PostgreSQL";
+        const dbProvider = data.system?.database_provider || dbType;
+
         const pill = document.getElementById("health-route-status-pill");
-        if (pill) pill.innerHTML = `<i class="fa-solid fa-circle-check"></i> ALL HEALTHY`;
+        if (pill) {
+            if (!data.system?.database_connected) {
+                pill.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> DB OFFLINE`;
+                pill.style.background = "rgba(239, 68, 68, 0.14)";
+                pill.style.color = "#f87171";
+            } else if (isEphemeralDb) {
+                pill.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> DEGRADED (EPHEMERAL DB)`;
+                pill.style.background = "rgba(245, 158, 11, 0.14)";
+                pill.style.color = "#fbbf24";
+            } else {
+                pill.innerHTML = `<i class="fa-solid fa-circle-check"></i> ALL HEALTHY`;
+                pill.style.background = "";
+                pill.style.color = "";
+            }
+        }
         
         const dbEl = document.getElementById("health-kpi-db");
-        if (dbEl) dbEl.textContent = data.system?.database_type || "PostgreSQL";
+        if (dbEl) {
+            dbEl.textContent = isEphemeralDb ? `${dbType} (Ephemeral)` : dbType;
+            dbEl.style.color = isEphemeralDb ? "#fbbf24" : "";
+            dbEl.title = dbProvider;
+        }
         
         const latEl = document.getElementById("health-kpi-avg-latency");
         if (latEl) latEl.textContent = `${latency} ms`;
         
         const tbody = document.getElementById("admin-health-full-tbody");
         if (tbody) {
+            const dbService = isEphemeralDb
+                ? {
+                    path: `${dbType} Fallback`,
+                    method: "EPHEMERAL DB",
+                    name: dbProvider,
+                    status: "DEGRADED (EPHEMERAL DB)",
+                    statusColor: "#fbbf24",
+                    latency: "Local I/O"
+                }
+                : {
+                    path: `${dbType} Engine`,
+                    method: "TCP/5432",
+                    name: "Relational Persistence & Spatial Index",
+                    status: data.system?.database_connected ? "ONLINE" : "OFFLINE",
+                    statusColor: data.system?.database_connected ? "#34d399" : "#f87171",
+                    latency: "1.2 ms"
+                };
             const services = [
                 { path: "/api/health", method: "GET", name: "Core API Gateway", status: "200 OK", latency: `${latency} ms` },
                 { path: "/api/admin/system-overview", method: "GET", name: "System Telemetry & Metrics", status: "200 OK", latency: `${latency + 4} ms` },
-                { path: "PostgreSQL Engine", method: "TCP/5432", name: "Relational Persistence & Spatial Index", status: data.system?.database_connected ? "ONLINE" : "OFFLINE", latency: "1.2 ms" },
+                dbService,
                 { path: "NASA FIRMS Telemetry", method: "HTTPS STAC", name: "Orbital VIIRS/MODIS Ingestion", status: "CONNECTED", latency: "142 ms" },
                 { path: "DBSCAN Spatial Engine", method: "IN-MEMORY", name: "Spatial Density Clusterer", status: "OPTIMIZED", latency: "8.4 ms" },
                 { path: "RandomForest Classifier", method: "INFERENCE", name: "AI Anomaly Classifier", status: data.machine_learning?.status || "READY", latency: "3.1 ms" }
             ];
             tbody.innerHTML = services.map(s => `
                 <tr>
-                    <td style="font-family: monospace; font-size: 11.5px; color: #38bdf8;">${s.path}</td>
-                    <td><span class="badge" style="background: rgba(59,130,246,0.15); color: #60a5fa; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;">${s.method}</span></td>
-                    <td style="font-size: 12px; font-weight: 600; color: #f1f5f9;">${s.name}</td>
-                    <td><span style="color: #34d399; font-weight: 700; font-size: 11px;"><i class="fa-solid fa-circle" style="font-size: 7px; vertical-align: middle; margin-right: 4px;"></i>${s.status}</span></td>
-                    <td style="text-align: right; font-family: monospace; font-size: 11.5px; color: #94a3b8;">${s.latency}</td>
+                    <td style="font-family: monospace; font-size: 11.5px; color: #38bdf8;">${escapeHtml(s.path)}</td>
+                    <td><span class="badge" style="background: rgba(59,130,246,0.15); color: #60a5fa; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;">${escapeHtml(s.method)}</span></td>
+                    <td style="font-size: 12px; font-weight: 600; color: #f1f5f9;">${escapeHtml(s.name)}</td>
+                    <td><span style="color: ${s.statusColor || '#34d399'}; font-weight: 700; font-size: 11px;"><i class="fa-solid fa-circle" style="font-size: 7px; vertical-align: middle; margin-right: 4px;"></i>${escapeHtml(s.status)}</span></td>
+                    <td style="text-align: right; font-family: monospace; font-size: 11.5px; color: #94a3b8;">${escapeHtml(s.latency)}</td>
                 </tr>
             `).join("");
         }
